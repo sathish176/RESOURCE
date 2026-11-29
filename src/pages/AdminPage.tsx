@@ -1,0 +1,601 @@
+import React, { useState } from 'react';
+import {
+  Megaphone,
+  CheckCircle2,
+  Trash2,
+  Plus,
+  Users,
+  Search,
+  ShoppingBag,
+  Crown,
+  Wallet,
+  Pencil,
+  Check,
+  X,
+} from 'lucide-react';
+import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
+import { useApp } from '../context/AppContext';
+import { ALL_CREATORS, DEPARTMENTS, getCreatorByEmail, MAIN_CREATOR } from '../data/mockData';
+import type { AcademicYear, DepartmentCode, RegisteredAccount } from '../types';
+
+export default function AdminPage() {
+  const {
+    user,
+    registeredAccounts,
+    isMainCreator,
+    setAuthModalOpen,
+    resources,
+    categories,
+    addCategory,
+    transactions,
+    visitLogs,
+    searchLogs,
+    reports,
+    resolveReport,
+    announcement,
+    updateAnnouncement,
+    departmentStats,
+    updateResourceStatus,
+    deleteResource,
+    toggleVerifyAccount,
+    updateAccountDetails,
+  } = useApp();
+
+  const [newAnnounce, setNewAnnounce] = useState(announcement);
+  const [newCategory, setNewCategory] = useState('');
+  const [editingEmail, setEditingEmail] = useState<string | null>(null);
+  const [editAccForm, setEditAccForm] = useState<{
+    name: string;
+    regNo: string;
+    department: DepartmentCode;
+    academicYear: AcademicYear;
+    semester: string;
+    phone: string;
+    whatsapp: string;
+    greenPoints: number;
+    verified: boolean;
+    bio: string;
+    password: string;
+  } | null>(null);
+
+  const startEditAccount = (acc: RegisteredAccount) => {
+    if (editingEmail === acc.email) {
+      setEditingEmail(null);
+      setEditAccForm(null);
+      return;
+    }
+    setEditingEmail(acc.email);
+    setEditAccForm({
+      name: acc.name,
+      regNo: acc.regNo,
+      department: acc.department,
+      academicYear: acc.academicYear,
+      semester: acc.semester,
+      phone: acc.phone,
+      whatsapp: acc.whatsapp,
+      greenPoints: acc.greenPoints,
+      verified: acc.verified,
+      bio: acc.bio || '',
+      password: '',
+    });
+  };
+
+  if (!user || !isMainCreator) {
+    return (
+      <div className="pt-32 pb-20 max-w-2xl mx-auto px-4 text-center">
+        <div className="glass-card-strong rounded-3xl p-8 space-y-5">
+          <Crown className="w-11 h-11 text-amber-300 mx-auto" />
+          <h1 className="text-2xl font-black text-white">Main Creator Exclusive Portal</h1>
+          <p className="text-sm text-slate-300">
+            Access to view member visits, search logs, buy/sell activities, and modify the website is restricted
+            exclusively to the Main Creator: <strong className="text-amber-300">{MAIN_CREATOR.name}</strong> (
+            <code className="text-teal-300">{MAIN_CREATOR.email}</code>).
+          </p>
+          <div className="p-4 rounded-2xl bg-[#0A081C] border border-white/10 text-left text-xs space-y-1.5">
+            {ALL_CREATORS.map((c, idx) => (
+              <div key={c.email} className="flex justify-between items-center py-1 border-b border-white/5 last:border-0">
+                <span className="text-slate-200 font-semibold">
+                  {idx + 1}. {c.name}{' '}
+                  <span className={c.role === 'Main Creator' ? 'text-amber-300' : 'text-slate-400'}>
+                    ({c.role})
+                  </span>
+                </span>
+                <span className="font-mono-num text-purple-300">{c.email}</span>
+              </div>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => setAuthModalOpen(true)}
+            className="px-6 py-3 rounded-xl gradient-btn text-xs font-bold text-white"
+          >
+            Sign In as Main Creator ({MAIN_CREATOR.email})
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const totalVisits = visitLogs.reduce((acc, v) => acc + v.visitCount, 0);
+  const soldCount = resources.filter((r) => r.status === 'Sold').length;
+
+  return (
+    <div className="pt-28 pb-16 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
+      {/* Header */}
+      <div className="glass-card-strong rounded-3xl p-6 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <p className="text-xs font-bold text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
+            <Crown className="w-4 h-4" />
+            Main Creator Exclusive · {MAIN_CREATOR.name} ({MAIN_CREATOR.email})
+          </p>
+          <h1 className="text-3xl font-black text-white mt-1">Main Creator Insights &amp; Website Controls</h1>
+        </div>
+
+        <div className="px-4 py-2 rounded-2xl bg-[#0A081C] border border-amber-400/30 text-xs">
+          <span className="text-amber-200 font-semibold">
+            Full activity tracking &amp; website modification unlocked
+          </span>
+        </div>
+      </div>
+
+      {/* Top KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 font-mono-num">
+        {[
+          { label: 'Members Logged In', value: visitLogs.length },
+          { label: 'Total Member Visits', value: totalVisits },
+          { label: 'Live Searches Logged', value: searchLogs.length },
+          { label: 'Buy / Sell / Rent Txs', value: transactions.length },
+          { label: 'Products Marked Sold', value: soldCount },
+        ].map((k) => (
+          <div key={k.label} className="glass-card rounded-2xl p-5">
+            <p className="text-2xl font-black text-white">{k.value}</p>
+            <p className="text-xs text-slate-400 font-sans mt-1">{k.label}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* Creator Analytics 1: Exact Members Visited with Mail IDs + Search Logs */}
+      <div className="grid lg:grid-cols-2 gap-6">
+        <div className="glass-card rounded-3xl p-6 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="font-bold text-white flex items-center gap-2">
+              <Users className="w-4 h-4 text-teal-300" /> Exact Members Logged In &amp; Visited ({visitLogs.length})
+            </h2>
+            <span className="text-[11px] text-slate-400">Visible to Main Creator only</span>
+          </div>
+          <div className="space-y-2.5 max-h-80 overflow-y-auto">
+            {visitLogs.length === 0 ? (
+              <p className="text-xs text-slate-400 py-4 text-center">No member visits logged yet.</p>
+            ) : (
+              visitLogs.map((v) => (
+                <div key={v.email} className="p-3 rounded-xl bg-[#0A081C] border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <p className="font-bold text-white flex flex-wrap items-center gap-1.5">
+                      <span>{v.name}</span>
+                      <span className="text-purple-300">({v.department})</span>
+                      {(() => {
+                        const creator = getCreatorByEmail(v.email);
+                        if (!creator) return null;
+                        return (
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
+                              creator.role === 'Main Creator'
+                                ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                                : 'bg-purple-500/20 border-purple-400/40 text-purple-200'
+                            }`}
+                          >
+                            {creator.role}
+                          </span>
+                        );
+                      })()}
+                    </p>
+                    <p className="text-teal-300 font-mono-num">{v.email}</p>
+                    {(v.phone || v.whatsapp) && (
+                      <p className="text-[11px] text-slate-400 font-mono-num">
+                        Ph: {v.phone || '-'} · WA: {v.whatsapp || '-'}
+                      </p>
+                    )}
+                  </div>
+                  <div className="text-right font-mono-num">
+                    <span className="px-2.5 py-1 rounded-lg bg-purple-500/20 text-purple-200 font-bold">
+                      {v.visitCount} {v.visitCount === 1 ? 'visit' : 'visits'}
+                    </span>
+                    <p className="text-[10px] text-slate-500 mt-1">{v.lastVisitedAt}</p>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="glass-card rounded-3xl p-6 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="font-bold text-white flex items-center gap-2">
+              <Search className="w-4 h-4 text-purple-300" /> Exact Member Search Logs ({searchLogs.length})
+            </h2>
+            <span className="text-[11px] text-slate-400">Live query tracking</span>
+          </div>
+          <div className="space-y-2.5 max-h-80 overflow-y-auto">
+            {searchLogs.length === 0 ? (
+              <p className="text-xs text-slate-400 py-4 text-center">
+                No searches recorded yet. Queries from logged-in PSG iTech members appear here in real time.
+              </p>
+            ) : (
+              searchLogs.map((s) => (
+                <div key={s.id} className="p-3 rounded-xl bg-[#0A081C] border border-white/10 flex items-center justify-between gap-2 text-xs">
+                  <div>
+                    <p className="font-bold text-white">&ldquo;{s.query}&rdquo;</p>
+                    <p className="text-slate-400">
+                      Searched by <strong className="text-teal-300">{s.userName}</strong> ({s.userEmail})
+                    </p>
+                    <p className="text-[11px] text-purple-300">
+                      Dept: {s.department || 'All'} · Cat: {s.category || 'All'}
+                    </p>
+                  </div>
+                  <span className="text-[10px] text-slate-500 font-mono-num shrink-0">{s.timestamp}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Creator Analytics 2: Complete Buy & Sell Ledger */}
+      <div className="glass-card rounded-3xl p-6 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="font-bold text-white flex items-center gap-2">
+            <ShoppingBag className="w-4 h-4 text-amber-300" /> Complete Campus Buy &amp; Sell Activity ({transactions.length})
+          </h2>
+          <span className="text-xs text-slate-400">Every item bought, sold, rented, swapped &amp; donated</span>
+        </div>
+        {transactions.length === 0 ? (
+          <p className="text-xs text-slate-400 py-4 text-center">
+            No buy, sell, rent, borrow, or swap transactions yet.
+          </p>
+        ) : (
+          <div className="grid md:grid-cols-2 gap-3 max-h-96 overflow-y-auto">
+            {transactions.map((tx) => (
+              <div key={tx.id} className="p-4 rounded-2xl bg-[#0A081C] border border-white/10 text-xs space-y-1.5">
+                <div className="flex justify-between items-start gap-2">
+                  <p className="font-bold text-white text-sm">
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-purple-500/25 text-purple-200 mr-2">{tx.type}</span>
+                    {tx.resourceName}
+                  </p>
+                  <span className="font-mono-num font-black text-teal-300 shrink-0">
+                    {tx.amount > 0 ? `₹${tx.amount}` : 'FREE'}
+                  </span>
+                </div>
+                <p className="text-slate-300">
+                  <strong>Buyer:</strong> {tx.buyerName || 'Student'} ({tx.buyerEmail || tx.toDept}) · Ph: {tx.buyerPhone || 'N/A'}
+                </p>
+                <p className="text-slate-300">
+                  <strong>Seller:</strong> {tx.sellerName || tx.counterpartName} ({tx.sellerEmail || tx.fromDept}) · Ph: {tx.sellerPhone || 'N/A'}
+                </p>
+                {tx.paymentMethod && (
+                  <p className="text-[11px] text-teal-300 flex items-center gap-1 font-mono-num">
+                    <Wallet className="w-3 h-3" /> {tx.paymentMethod} {tx.paymentReference ? `(${tx.paymentReference})` : ''}
+                  </p>
+                )}
+                <div className="flex justify-between items-center text-[11px] pt-1">
+                  <span className="text-amber-200 font-semibold">{tx.status}</span>
+                  <span className="text-slate-500 font-mono-num">{tx.date}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Main Creator Website Modification Controls */}
+      <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-400/35 text-xs text-amber-100 flex items-center gap-2">
+        <Crown className="w-4 h-4 text-amber-300 shrink-0" />
+        <span>
+          <strong>Main Creator Modification Zone ({MAIN_CREATOR.name}):</strong> Only your account ({MAIN_CREATOR.email}) can edit site announcements, categories, student verifications, reports, and listings.
+        </span>
+      </div>
+
+          <div className="grid lg:grid-cols-2 gap-6">
+            <div className="glass-card rounded-2xl p-6 space-y-3">
+              <h2 className="font-bold text-white flex items-center gap-2">
+                <Megaphone className="w-4 h-4 text-teal-300" /> Update Top Campus Announcement Bar
+              </h2>
+              <div className="flex gap-2">
+                <input
+                  value={newAnnounce}
+                  onChange={(e) => setNewAnnounce(e.target.value)}
+                  className="flex-1 px-3 py-2.5 rounded-xl bg-[#0A081C] border border-purple-400/25 text-xs text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => updateAnnouncement(newAnnounce)}
+                  className="px-4 py-2.5 rounded-xl gradient-btn text-xs font-bold text-white whitespace-nowrap"
+                >
+                  Update Banner
+                </button>
+              </div>
+            </div>
+
+            <div className="glass-card rounded-2xl p-6 space-y-3">
+              <h2 className="font-bold text-white">Category Management ({categories.length})</h2>
+              <div className="flex gap-2">
+                <input
+                  value={newCategory}
+                  onChange={(e) => setNewCategory(e.target.value)}
+                  placeholder="Add new campus resource category..."
+                  className="flex-1 px-3 py-2.5 rounded-xl bg-[#0A081C] border border-purple-400/25 text-xs text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    addCategory(newCategory);
+                    setNewCategory('');
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-teal-500 text-slate-950 text-xs font-bold flex items-center gap-1"
+                >
+                  <Plus className="w-4 h-4" /> Add
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid lg:grid-cols-2 gap-6">
+            <div className="glass-card rounded-2xl p-6 space-y-3">
+              <h2 className="font-bold text-white">Registered PSG iTech Members ({registeredAccounts.length})</h2>
+              {registeredAccounts.length === 0 ? (
+                <p className="text-xs text-slate-400">No registered members yet.</p>
+              ) : (
+                registeredAccounts.map((acc) => {
+                  const isEditingThis = editingEmail === acc.email && editAccForm;
+                  return (
+                    <div key={acc.email} className="p-3 rounded-xl bg-[#0A081C] border border-white/10 space-y-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="font-bold text-white flex flex-wrap items-center gap-1.5">
+                            <span>
+                              {acc.name} ({acc.department} · {acc.academicYear})
+                            </span>
+                            {(() => {
+                              const creator = getCreatorByEmail(acc.email);
+                              if (!creator) return null;
+                              return (
+                                <span
+                                  className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
+                                    creator.role === 'Main Creator'
+                                      ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                                      : 'bg-purple-500/20 border-purple-400/40 text-purple-200'
+                                  }`}
+                                >
+                                  {creator.role}
+                                </span>
+                              );
+                            })()}
+                          </p>
+                          <p className="text-slate-400 font-mono-num">
+                            {acc.email} · Reg: {acc.regNo} · {acc.greenPoints} GP
+                          </p>
+                          <p className="text-[11px] text-teal-300 font-mono-num">
+                            Ph: {acc.phone} · WA: {acc.whatsapp}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startEditAccount(acc)}
+                            className="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/35 text-purple-200 font-bold flex items-center gap-1"
+                          >
+                            {isEditingThis ? <X className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
+                            {isEditingThis ? 'Close' : 'Edit Details'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleVerifyAccount(acc.email)}
+                            className={`px-3 py-1.5 rounded-lg font-bold ${
+                              acc.verified ? 'bg-teal-500/20 text-teal-300' : 'bg-amber-500/20 text-amber-300'
+                            }`}
+                          >
+                            {acc.verified ? 'Verified' : 'Verify Student'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {isEditingThis && editAccForm && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const ok = updateAccountDetails(acc.email, editAccForm);
+                            if (ok) {
+                              setEditingEmail(null);
+                              setEditAccForm(null);
+                            }
+                          }}
+                          className="p-3 rounded-xl bg-white/5 border border-purple-400/30 space-y-2"
+                        >
+                          <p className="text-[11px] font-bold text-amber-300">
+                            Editing Account Details for {acc.email}
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              required
+                              value={editAccForm.name}
+                              onChange={(e) => setEditAccForm({ ...editAccForm, name: e.target.value })}
+                              placeholder="Full Name"
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white"
+                            />
+                            <input
+                              required
+                              value={editAccForm.regNo}
+                              onChange={(e) => setEditAccForm({ ...editAccForm, regNo: e.target.value })}
+                              placeholder="Reg. No (e.g. 7155...)"
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white font-mono-num"
+                            />
+                            <select
+                              value={editAccForm.department}
+                              onChange={(e) =>
+                                setEditAccForm({ ...editAccForm, department: e.target.value as DepartmentCode })
+                              }
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white"
+                            >
+                              {DEPARTMENTS.map((d) => (
+                                <option key={d.code} value={d.code}>
+                                  {d.code} — {d.name}
+                                </option>
+                              ))}
+                            </select>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <select
+                                value={editAccForm.academicYear}
+                                onChange={(e) =>
+                                  setEditAccForm({ ...editAccForm, academicYear: e.target.value as AcademicYear })
+                                }
+                                className="px-2 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white"
+                              >
+                                {(['1st Year', '2nd Year', '3rd Year', '4th Year'] as AcademicYear[]).map((y) => (
+                                  <option key={y}>{y}</option>
+                                ))}
+                              </select>
+                              <select
+                                value={editAccForm.semester}
+                                onChange={(e) => setEditAccForm({ ...editAccForm, semester: e.target.value })}
+                                className="px-2 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white"
+                              >
+                                {['Sem 1', 'Sem 2', 'Sem 3', 'Sem 4', 'Sem 5', 'Sem 6', 'Sem 7', 'Sem 8'].map((s) => (
+                                  <option key={s}>{s}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <input
+                              required
+                              type="tel"
+                              value={editAccForm.phone}
+                              onChange={(e) => setEditAccForm({ ...editAccForm, phone: e.target.value })}
+                              placeholder="Phone Number"
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white font-mono-num"
+                            />
+                            <input
+                              required
+                              type="tel"
+                              value={editAccForm.whatsapp}
+                              onChange={(e) => setEditAccForm({ ...editAccForm, whatsapp: e.target.value })}
+                              placeholder="WhatsApp Number"
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white font-mono-num"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              value={editAccForm.greenPoints}
+                              onChange={(e) =>
+                                setEditAccForm({ ...editAccForm, greenPoints: Number(e.target.value) })
+                              }
+                              placeholder="Green Points"
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white font-mono-num"
+                            />
+                            <input
+                              type="password"
+                              minLength={6}
+                              value={editAccForm.password}
+                              onChange={(e) => setEditAccForm({ ...editAccForm, password: e.target.value })}
+                              placeholder="New Password (leave blank to keep)"
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white"
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={editAccForm.verified}
+                                onChange={(e) => setEditAccForm({ ...editAccForm, verified: e.target.checked })}
+                                className="accent-teal-400"
+                              />
+                              Verified Member
+                            </label>
+                            <button
+                              type="submit"
+                              className="px-3.5 py-1.5 rounded-lg gradient-btn text-white font-bold flex items-center gap-1"
+                            >
+                              <Check className="w-3.5 h-3.5" /> Save Account Changes
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="glass-card rounded-2xl p-6 space-y-3">
+              <h2 className="font-bold text-white">Report Moderation ({reports.length})</h2>
+              {reports.length === 0 ? (
+                <p className="text-xs text-slate-400">No open moderation reports.</p>
+              ) : (
+                reports.map((r) => (
+                  <div key={r.id} className="p-3 rounded-xl bg-[#0A081C] border border-white/10 flex items-center justify-between text-xs">
+                    <div>
+                      <p className="font-bold text-white">{r.target}</p>
+                      <p className="text-slate-400">{r.reason} · {r.status}</p>
+                    </div>
+                    {r.status === 'Open' ? (
+                      <button
+                        type="button"
+                        onClick={() => resolveReport(r.id)}
+                        className="px-3 py-1.5 rounded-lg gradient-btn text-white font-bold flex items-center gap-1"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Resolve
+                      </button>
+                    ) : (
+                      <span className="text-teal-300 font-bold">Resolved</span>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="grid lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-6 glass-card rounded-2xl p-6">
+              <h2 className="font-bold text-white mb-4">Department-wise Resource Distribution</h2>
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={departmentStats}>
+                    <XAxis dataKey="code" stroke="#94a3b8" fontSize={11} />
+                    <YAxis stroke="#94a3b8" fontSize={11} allowDecimals={false} />
+                    <Tooltip contentStyle={{ backgroundColor: '#141132', border: '1px solid #7C3AED', borderRadius: 12 }} />
+                    <Bar dataKey="count" fill="#A855F7" radius={[6, 6, 0, 0]} name="Listings" />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            <div className="lg:col-span-6 glass-card rounded-2xl p-6">
+              <h2 className="font-bold text-white mb-3">Listing Moderation ({resources.length})</h2>
+              <div className="space-y-2 max-h-64 overflow-y-auto">
+                {resources.map((r) => (
+                  <div key={r.id} className="p-2.5 rounded-xl bg-[#0A081C] border border-white/5 flex items-center justify-between gap-2 text-xs">
+                    <span className="truncate pr-2 text-slate-200">
+                      [{r.department}] {r.name} — {r.status === 'Sold' ? 'SOLD' : r.price === 0 ? 'FREE' : `₹${r.price}`}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => updateResourceStatus(r.id, r.status === 'Sold' ? 'Available' : 'Sold')}
+                        className="px-2 py-1 rounded bg-white/10 text-[11px] text-amber-200 hover:bg-white/20"
+                      >
+                        {r.status === 'Sold' ? 'Relist' : 'Mark Sold'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteResource(r.id)}
+                        className="text-rose-400 hover:text-rose-300"
+                        title="Remove listing"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+    </div>
+  );
+}

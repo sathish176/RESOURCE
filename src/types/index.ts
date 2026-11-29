@@ -1,0 +1,305 @@
+export type DepartmentCode =
+  | 'CE'
+  | 'ME'
+  | 'CSE'
+  | 'ECE'
+  | 'EEE'
+  | 'AI & DS'
+  | 'RAI'
+  | 'B.Design'
+  | 'VLSI'
+  | 'ICE';
+
+export type AcademicYear = '1st Year' | '2nd Year' | '3rd Year' | '4th Year';
+
+export type ResourceAction = 'Sell' | 'Rent' | 'Donate' | 'Borrow' | 'Exchange';
+
+export type ResourceCondition = 'Like New' | 'Good' | 'Usable';
+
+export type ResourceStatus = 'Available' | 'Sold' | 'Paused' | 'Reserved' | 'Completed';
+
+export type BorrowLifecycleStatus = 'Available' | 'Requested' | 'Borrowed' | 'Returned';
+
+export type PaymentMethod =
+  | 'Google Pay (GPay)'
+  | 'PhonePe'
+  | 'Paytm'
+  | 'BHIM / Other UPI'
+  | 'Credit / Debit Card'
+  | 'Net Banking'
+  | 'Cash on Campus Handover'
+  | 'Mutual Deal (Settle with Owner)';
+
+export interface DepartmentInfo {
+  code: DepartmentCode;
+  name: string;
+  shortDesc: string;
+  accent: string;
+  suggestions: string[];
+  announcement: string;
+}
+
+export interface StudentUser {
+  id: string;
+  name: string;
+  email: string;
+  regNo: string;
+  phone?: string;
+  whatsapp?: string;
+  department: DepartmentCode;
+  academicYear: AcademicYear;
+  semester: string;
+  role: 'student' | 'admin';
+  verified: boolean;
+  greenPoints: number;
+  bio?: string;
+}
+
+export interface RegisteredAccount extends StudentUser {
+  password: string;
+  phone: string;
+  whatsapp: string;
+  createdAt: string;
+}
+
+export interface ResourceReview {
+  id: string;
+  author: string;
+  department: DepartmentCode;
+  rating: number;
+  text: string;
+  date: string;
+}
+
+export interface ResourceItem {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  images: string[];
+  videos?: string[];
+  originalPrice: number;
+  price: number; // Selling price (for Sell) or weekly rent rate (for Rent)
+  negotiable?: boolean;
+  rentPeriodUnit?: 'week' | 'month';
+  rentMaxDuration?: string;
+  damageFineAmount?: number;
+  damageFinePolicy?: string;
+  deposit?: number;
+  borrowDuration?: string;
+  borrowConditions?: string;
+  availabilityWindow?: string;
+  exchangeFor?: string;
+  condition: ResourceCondition;
+  department: DepartmentCode;
+  academicYear: AcademicYear;
+  semester: string;
+  quantity: number;
+  action: ResourceAction;
+  sellerId: string;
+  sellerName: string;
+  sellerEmail?: string;
+  sellerPhone?: string;
+  sellerWhatsapp?: string;
+  sellerRating: number;
+  verified: boolean;
+  status: ResourceStatus;
+  views: number;
+  createdAt: string;
+  tags: string[];
+  reviews?: ResourceReview[];
+}
+
+export interface NegotiationOffer {
+  id: string;
+  resourceId: string;
+  resourceName: string;
+  listedPrice: number;
+  offeredPrice: number;
+  buyerName: string;
+  buyerEmail?: string;
+  buyerPhone?: string;
+  buyerWhatsapp?: string;
+  buyerDept: DepartmentCode;
+  sellerName: string;
+  sellerEmail?: string;
+  sellerPhone?: string;
+  sellerWhatsapp?: string;
+  sellerDept: DepartmentCode;
+  message: string;
+  status: 'Pending' | 'Accepted' | 'Countered' | 'Declined';
+  counterPrice?: number;
+  date: string;
+}
+
+export interface ResourceRequest {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  department: DepartmentCode;
+  academicYear: AcademicYear;
+  budget: number;
+  condition: string;
+  urgency: 'Urgent' | 'Medium' | 'Normal';
+  requesterName: string;
+  createdAt: string;
+  responses: number;
+}
+
+export interface StarterPack {
+  id: string;
+  name: string;
+  department: DepartmentCode;
+  semester: string;
+  items: string[];
+  mrp: number;
+  price: number;
+  savings: number;
+}
+
+export interface SeniorMentor {
+  id: string;
+  name: string;
+  department: DepartmentCode;
+  year: AcademicYear;
+  greenPoints: number;
+  itemsShared: number;
+  advice: string;
+}
+
+export interface CommunityComment {
+  id: string;
+  author: string;
+  text: string;
+}
+
+export interface CommunityPost {
+  id: string;
+  author: string;
+  department: DepartmentCode;
+  channel: string;
+  type: string;
+  title: string;
+  body: string;
+  likes: number;
+  comments: CommunityComment[];
+  createdAt: string;
+}
+
+export interface CampusTransaction {
+  id: string;
+  type: 'Purchase' | 'Rent' | 'Donate' | 'Borrow' | 'Exchange';
+  resourceId: string;
+  resourceName: string;
+  fromDept: DepartmentCode;
+  toDept: DepartmentCode;
+  counterpartName: string;
+  buyerId?: string;
+  buyerName?: string;
+  buyerEmail?: string;
+  buyerPhone?: string;
+  buyerWhatsapp?: string;
+  sellerId?: string;
+  sellerName?: string;
+  sellerEmail?: string;
+  sellerPhone?: string;
+  sellerWhatsapp?: string;
+  paymentMethod?: PaymentMethod;
+  paymentReference?: string;
+  status: string;
+  borrowStatus?: BorrowLifecycleStatus;
+  rentDuration?: string;
+  returnDate?: string;
+  damageReported?: boolean;
+  damageNote?: string;
+  damageFineAmount?: number;
+  damageFineStatus?: 'None' | 'Fine Charged' | 'Paid by Buyer';
+  damageFinePaymentMethod?: PaymentMethod;
+  damageFinePaymentRef?: string;
+  handoverPhoto?: string;
+  returnPhoto?: string;
+  aiReturnCheck?: AiReturnCheckResult;
+  counterOffer?: string;
+  note?: string;
+  date: string;
+  amount: number;
+}
+
+export interface AiReturnCheckResult {
+  returnedAsGiven: boolean;
+  verdict: 'Matches Original Condition' | 'Minor Wear / Check Needed' | 'Damage or Missing Parts Detected';
+  similarityScore: number;
+  findings: string[];
+  summary: string;
+  suggestedMutualFineRange: string;
+  checkedAt: string;
+}
+
+export interface AiImageRecognitionResult {
+  name: string;
+  category: string;
+  condition: ResourceCondition;
+  department: DepartmentCode;
+  description: string;
+  estimatedMrp: number;
+  suggestedResalePrice: number;
+  detectedItems: string[];
+  conditionNotes: string;
+}
+
+export interface AiSmartMatchItem {
+  resourceId: string;
+  matchScore: number;
+  reason: string;
+  crossDeptHighlight: string;
+}
+
+export interface VisitorLog {
+  email: string;
+  name: string;
+  department: DepartmentCode;
+  phone?: string;
+  whatsapp?: string;
+  visitCount: number;
+  lastVisitedAt: string;
+}
+
+export interface SearchLog {
+  id: string;
+  userName: string;
+  userEmail: string;
+  query: string;
+  department?: string;
+  category?: string;
+  timestamp: string;
+}
+
+export interface DirectMessage {
+  id: string;
+  withName: string;
+  text: string;
+  sender: 'me' | 'them';
+  time: string;
+}
+
+export interface AppNotification {
+  id: string;
+  text: string;
+  unread: boolean;
+  time: string;
+}
+
+export interface ModerationReport {
+  id: string;
+  target: string;
+  reason: string;
+  status: 'Open' | 'Resolved';
+}
+
+export interface CrossDeptMatch {
+  id: string;
+  request: ResourceRequest;
+  resource: ResourceItem;
+  summary: string;
+}

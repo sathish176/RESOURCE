@@ -1,0 +1,86 @@
+import React, { useState, useEffect } from 'react';
+import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
+import { AppProvider, useApp } from './context/AppContext';
+import { Navbar, AuthModal, PsgLoginGate, ToastBanner, Footer } from './components/BrandAndLayout';
+import ResourceDetailModal from './components/ResourceDetailModal';
+import CampusChatbot from './components/CampusChatbot';
+import { isPsgCollegeEmail } from './data/mockData';
+import HomePage from './pages/HomePage';
+import MarketplacePage from './pages/MarketplacePage';
+import { AllDepartmentsPage, DepartmentHubDetail } from './pages/DepartmentsPage';
+import {
+  UploadResourcePage,
+  DonatePage,
+  ExchangePage,
+  BorrowPage,
+  RequestsBoardPage,
+} from './pages/WorkflowsPage';
+import CommunityPage from './pages/CommunityPage';
+import DashboardPage from './pages/DashboardPage';
+import ImpactPage from './pages/ImpactPage';
+import AdminPage from './pages/AdminPage';
+import ThreeInspectorPage from './pages/ThreeInspectorPage';
+import type { ResourceItem } from './types';
+
+function ScrollToTop() {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [pathname]);
+  return null;
+}
+
+function AppShell() {
+  const { user } = useApp();
+  const [selectedResource, setSelectedResource] = useState<ResourceItem | null>(null);
+
+  if (!user || !isPsgCollegeEmail(user.email)) {
+    return (
+      <>
+        <PsgLoginGate />
+        <ToastBanner />
+      </>
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col text-slate-100">
+      <ScrollToTop />
+      <Navbar />
+      <main className="flex-1">
+        <Routes>
+          <Route path="/" element={<HomePage onSelectResource={setSelectedResource} />} />
+          <Route path="/marketplace" element={<MarketplacePage onSelectResource={setSelectedResource} />} />
+          <Route path="/departments" element={<AllDepartmentsPage />} />
+          <Route path="/departments/:code" element={<DepartmentHubDetail onSelectResource={setSelectedResource} />} />
+          <Route path="/upload" element={<UploadResourcePage />} />
+          <Route path="/donate" element={<DonatePage onSelectResource={setSelectedResource} />} />
+          <Route path="/exchange" element={<ExchangePage onSelectResource={setSelectedResource} />} />
+          <Route path="/borrow" element={<BorrowPage onSelectResource={setSelectedResource} />} />
+          <Route path="/requests" element={<RequestsBoardPage />} />
+          <Route path="/community" element={<CommunityPage />} />
+          <Route path="/dashboard" element={<DashboardPage onSelectResource={setSelectedResource} />} />
+          <Route path="/impact" element={<ImpactPage />} />
+          <Route path="/admin" element={<AdminPage />} />
+          <Route path="/3d-inspector" element={<ThreeInspectorPage />} />
+          <Route path="*" element={<HomePage onSelectResource={setSelectedResource} />} />
+        </Routes>
+      </main>
+      <Footer />
+      <ResourceDetailModal item={selectedResource} onClose={() => setSelectedResource(null)} />
+      <CampusChatbot />
+      <AuthModal />
+      <ToastBanner />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <BrowserRouter>
+      <AppProvider>
+        <AppShell />
+      </AppProvider>
+    </BrowserRouter>
+  );
+}
