@@ -824,8 +824,31 @@ function finalizePaidOrder(
   return { order, tx };
 }
 
+function parseCliArgs(argv: string[]): { port?: number; host?: string } {
+  let port: number | undefined;
+  let host: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if ((arg === '--port' || arg === '-p') && argv[i + 1]) {
+      const n = Number(argv[i + 1]);
+      if (Number.isFinite(n) && n > 0) port = n;
+      i++;
+    } else if (arg.startsWith('--port=')) {
+      const n = Number(arg.slice('--port='.length));
+      if (Number.isFinite(n) && n > 0) port = n;
+    } else if ((arg === '--host' || arg === '-H') && argv[i + 1]) {
+      host = argv[i + 1];
+      i++;
+    } else if (arg.startsWith('--host=')) {
+      host = arg.slice('--host='.length);
+    }
+  }
+  return { port, host };
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', true);
   const server = http.createServer(app);
 
   // Preserve rawBody for Razorpay webhook HMAC verification
@@ -838,9 +861,13 @@ async function startServer() {
     })
   );
 
-  // WebSocket server on port 3000 (/ws) for real-time multi-user sync
+  // WebSocket server on HTTP server (/ws) for real-time multi-user sync
   const wss = new WebSocketServer({ server, path: '/ws' });
   const wsClients = new Map<WebSocket, { email?: string; role?: 'student' | 'admin' }>();
+
+  wss.on('error', (err) => {
+    console.warn('[RE:SOURCE] WebSocket server error:', err.message);
+  });
 
   function broadcastUpdate(topic: string, targetEmails?: string[]) {
     const metrics = getPublicMetrics();
@@ -852,11 +879,20 @@ async function startServer() {
       if (targets && meta.role !== 'admin') {
         if (!meta.email || !targets.has(meta.email.toLowerCase())) continue;
       }
-      client.send(payload);
+      try {
+        client.send(payload);
+      } catch {
+        // Ignore broken client socket during broadcast
+      }
     }
   }
 
   wss.on('connection', (ws, req) => {
+    ws.on('error', (err) => {
+      console.warn('[RE:SOURCE] WebSocket client socket error:', err.message);
+      wsClients.delete(ws);
+    });
+
     const cookies = parseCookies(req.headers.cookie);
     let clientMeta: { email?: string; role?: 'student' | 'admin' } = {};
     if (cookies[SESSION_COOKIE_NAME]) {
@@ -868,7 +904,11 @@ async function startServer() {
     }
     wsClients.set(ws, clientMeta);
 
-    ws.send(JSON.stringify({ type: 'connected', metrics: getPublicMetrics(), ts: Date.now() }));
+    try {
+      ws.send(JSON.stringify({ type: 'connected', metrics: getPublicMetrics(), ts: Date.now() }));
+    } catch {
+      // Ignore immediate close during handshake
+    }
 
     ws.on('message', (raw) => {
       try {
@@ -3564,25 +3604,78 @@ async function startServer() {
     }
   });
 
+  // API 404 fallback so unknown /api/* calls never silently return index.html
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API endpoint not found.' });
+  });
+
+  // Express error middleware (e.g. invalid JSON body or unexpected middleware error)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : 500;
+    const msg = err instanceof Error ? err.message : 'Internal server error';
+    console.error(`[RE:SOURCE] Express error on ${req.method} ${req.originalUrl}:`, msg);
+    return res.status(status).json({ ok: false, error: msg });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
+    const disableHmr =
+      process.env.DISABLE_HMR === 'true' || Boolean(process.env.NG_ALLOWED_HOSTS) || Boolean(process.env.K_SERVICE);
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ...(disableHmr ? { hmr: false, ws: false } : {}),
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    const indexHtmlPath = path.join(distDir, 'index.html');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (fs.existsSync(indexHtmlPath)) {
+        return res.sendFile(indexHtmlPath);
+      }
+      return res
+        .status(503)
+        .send('Application build not found. Please run "npm run build" before starting in production mode.');
     });
   }
 
-  const port = Number(process.env.PORT) || 3000;
-  server.listen(port, '0.0.0.0', () => {
-    console.log(`RE:SOURCE PSG iTech server running on http://0.0.0.0:${port}`);
+  const cli = parseCliArgs(process.argv.slice(2));
+  const port = cli.port || Number(process.env.PORT) || 3000;
+  const host = cli.host || '0.0.0.0';
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(`[RE:SOURCE] HTTP server error on ${host}:${port}:`, err.message);
+    if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
+      process.exit(1);
+    }
+  });
+
+  server.listen(port, host, () => {
+    console.log(`RE:SOURCE PSG iTech server running on http://${host}:${port}`);
   });
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('[RE:SOURCE] Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[RE:SOURCE] Uncaught exception:', err);
+});
+
+startServer().catch((err) => {
+  console.error('[RE:SOURCE] Fatal server startup error:', err);
+  process.exit(1);
+});
