@@ -21,8 +21,10 @@ import {
   Box,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { DEPARTMENTS, ASSETS, calculateRecommendedPrice, PRICE_RULES, formatWhatsAppLink } from '../data/mockData';
+import { DEPARTMENTS, ASSETS, calculateRecommendedPrice, formatWhatsAppLink } from '../data/mockData';
 import ResourceCard from '../components/ResourceCard';
+import MediationHub from '../components/MediationHub';
+import PaymentCheckoutModal, { type PaymentCheckoutRequest } from '../components/PaymentCheckoutModal';
 import type {
   AcademicYear,
   AiImageRecognitionResult,
@@ -74,10 +76,11 @@ function readVideoSource(file: File): Promise<string> {
 }
 
 export function UploadResourcePage() {
-  const { user, categories, addOrUpdateResource, resources, updateResourceStatus, deleteResource, showToast } = useApp();
+  const { user, categories, addOrUpdateResource, resources, updateResourceStatus, deleteResource, showToast, apiFetch } = useApp();
   const [params] = useSearchParams();
 
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
+  const [submitting, setSubmitting] = useState(false);
   const [uploadedPhotos, setUploadedPhotos] = useState<string[]>([]);
   const [uploadedVideos, setUploadedVideos] = useState<string[]>([]);
   const [recognizingImage, setRecognizingImage] = useState(false);
@@ -114,6 +117,14 @@ export function UploadResourcePage() {
   });
 
   useEffect(() => {
+    const editParam = params.get('edit');
+    if (editParam) {
+      const target = resources.find((r) => r.id === editParam);
+      if (target) {
+        loadForEdit(target);
+        return;
+      }
+    }
     const act = params.get('action') as ResourceAction | null;
     if (act && ['Sell', 'Rent', 'Donate', 'Borrow', 'Exchange'].includes(act)) {
       setForm((f) => ({
@@ -122,13 +133,16 @@ export function UploadResourcePage() {
         price: act === 'Donate' || act === 'Borrow' || act === 'Exchange' ? 0 : act === 'Rent' ? 120 : f.price || 590,
       }));
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params]);
 
   const recommendedPrice = calculateRecommendedPrice(form.originalPrice);
   const invalidPrice =
-    (form.action === 'Sell' && Number(form.originalPrice) > 0 && Number(form.price) >= Number(form.originalPrice)) ||
-    ((form.action === 'Sell' || form.action === 'Rent') && Number(form.price) > PRICE_RULES.HARD_CAMPUS_CAP_INR);
-  const aboveRecommended = form.action === 'Sell' && !invalidPrice && Number(form.price) > recommendedPrice;
+    Number(form.originalPrice) < 0 ||
+    !Number.isFinite(Number(form.originalPrice)) ||
+    ((form.action === 'Sell' || form.action === 'Rent') &&
+      (!Number.isFinite(Number(form.price)) || Number(form.price) <= 0));
+  const aboveRecommended = form.action === 'Sell' && !invalidPrice && Number(form.originalPrice) > 0 && Number(form.price) > recommendedPrice;
   const studentSavings = Math.max(
     0,
     Number(form.originalPrice) - (form.action === 'Sell' || form.action === 'Rent' ? Number(form.price) : 0)
@@ -146,9 +160,8 @@ export function UploadResourcePage() {
     setRecognizingImage(true);
     setAiRecognitionError('');
     try {
-      const res = await fetch('/api/ai/recognize-image', {
+      const res = await apiFetch('/api/ai/recognize-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           imageBase64: imageSrc,
           categories,
@@ -207,15 +220,17 @@ export function UploadResourcePage() {
     e.target.value = '';
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     const images: string[] = [...uploadedPhotos];
     if (form.imageUrl.trim()) images.push(form.imageUrl.trim());
     if (form.secondImageUrl.trim()) images.push(form.secondImageUrl.trim());
     const videos: string[] = [...uploadedVideos];
     if (form.videoUrl.trim()) videos.push(form.videoUrl.trim());
 
-    const ok = addOrUpdateResource({
+    const ok = await addOrUpdateResource({
       id: editingId,
       name: form.name,
       description: form.description,
@@ -243,6 +258,7 @@ export function UploadResourcePage() {
       deposit: form.deposit,
       exchangeFor: form.exchangeFor,
     });
+    setSubmitting(false);
 
     if (ok) {
       setEditingId(undefined);
@@ -302,7 +318,7 @@ export function UploadResourcePage() {
             </h1>
           </div>
           <div className="px-4 py-2.5 rounded-2xl bg-teal-500/10 border border-teal-400/35 text-xs text-teal-100 font-mono-num">
-            <strong>Seller Freedom:</strong> Set your own affordable price below MRP (Negotiable) ·{' '}
+            <strong>Seller Freedom:</strong> Set your own price freely (no min/max limits · Negotiable) ·{' '}
             <strong>Rent</strong> by week/month · Donate ₹0 for <strong>2× Green Points</strong>
           </div>
         </div>
@@ -502,11 +518,10 @@ export function UploadResourcePage() {
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-[11px] text-slate-400">Original Retail MRP (₹)</label>
+                <label className="text-[11px] text-slate-400">Original Retail MRP (₹, optional)</label>
                 <input
                   type="number"
-                  min={50}
-                  required
+                  min={0}
                   value={form.originalPrice}
                   onChange={(e) => setForm({ ...form, originalPrice: Number(e.target.value) })}
                   className="w-full mt-1 px-3 py-2.5 rounded-xl bg-[#0A081C] border border-purple-400/25 text-white font-mono-num"
@@ -516,12 +531,11 @@ export function UploadResourcePage() {
               {form.action === 'Sell' ? (
                 <div>
                   <label className="text-[11px] text-teal-300 font-semibold font-mono-num">
-                    Your Affordable Price (Rec. ≤₹{recommendedPrice})
+                    Your Selling Price (₹ · Set Any Price)
                   </label>
                   <input
                     type="number"
                     min={1}
-                    max={PRICE_RULES.HARD_CAMPUS_CAP_INR}
                     required
                     value={form.price}
                     onChange={(e) => setForm({ ...form, price: Number(e.target.value) })}
@@ -537,8 +551,7 @@ export function UploadResourcePage() {
                   </label>
                   <input
                     type="number"
-                    min={10}
-                    max={PRICE_RULES.HARD_CAMPUS_CAP_INR}
+                    min={1}
                     required
                     value={form.price}
                     onChange={(e) => setForm({ ...form, price: Number(e.target.value) })}
@@ -627,8 +640,7 @@ export function UploadResourcePage() {
                     <label className="text-[10px] text-amber-300 font-semibold block mb-1">Damage Fine (₹)</label>
                     <input
                       type="number"
-                      min={50}
-                      required
+                      min={0}
                       placeholder="Fine ₹"
                       value={form.damageFineAmount}
                       onChange={(e) => setForm({ ...form, damageFineAmount: Number(e.target.value) })}
@@ -668,19 +680,12 @@ export function UploadResourcePage() {
               <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-400/40 text-xs text-rose-200 flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
-                  Price must stay affordable—below Original MRP (₹{form.originalPrice}) and ≤₹{PRICE_RULES.HARD_CAMPUS_CAP_INR}.
+                  Please enter a valid positive price greater than ₹0 (and non-negative MRP).
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setForm((f) => ({ ...f, price: Math.min(recommendedPrice, PRICE_RULES.HARD_CAMPUS_CAP_INR) }))}
-                  className="px-2.5 py-1 rounded-lg bg-teal-500 text-slate-950 font-bold shrink-0"
-                >
-                  Use ₹{recommendedPrice}
-                </button>
               </div>
             ) : aboveRecommended ? (
               <p className="text-xs text-amber-300 font-mono-num">
-                Tip: 60% MRP (≤₹{recommendedPrice}) sells fastest, though you&apos;re free to list at ₹{form.price} with negotiation enabled.
+                Optional Tip: ₹{recommendedPrice} (60% of MRP) sells fastest, or list at your chosen price of ₹{form.price}.
               </p>
             ) : (
               <p className="text-xs text-teal-300 font-mono-num">
@@ -750,6 +755,17 @@ export function UploadResourcePage() {
                 />
               </div>
             </div>
+
+            {(form.action === 'Sell' || form.action === 'Rent') && !user?.payoutAccount?.bankAccountLast4 && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-100 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Tip: Connect your Seller Bank / Payout Account in your Dashboard to verify payouts and prepare for Razorpay Route transfers.
+                </span>
+                <Link to="/dashboard" className="font-bold text-teal-300 underline shrink-0">
+                  Set Up Payout →
+                </Link>
+              </div>
+            )}
 
             <div className="flex gap-2">
               <button
@@ -1056,8 +1072,8 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
     updateTransactionStatus,
     updateTransactionReturnCheck,
     chargeDamageFine,
-    payDamageFine,
     showToast,
+    apiFetch,
   } = useApp();
   const rentable = resources.filter((r) => r.action === 'Rent');
   const borrowable = resources.filter((r) => r.action === 'Borrow');
@@ -1066,6 +1082,8 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
   const [payMethodMap, setPayMethodMap] = useState<Record<string, PaymentMethod>>({});
   const [aiCheckingId, setAiCheckingId] = useState<string | null>(null);
   const [aiCheckErrorMap, setAiCheckErrorMap] = useState<Record<string, string>>({});
+  const [mediationTxId, setMediationTxId] = useState<string | null>(null);
+  const [checkoutReq, setCheckoutReq] = useState<PaymentCheckoutRequest | null>(null);
 
   const handleReturnCheckPhoto = async (
     txId: string,
@@ -1075,7 +1093,7 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
     const file = e.target.files?.[0];
     if (!file) return;
     const dataUrl = await compressImageToDataUrl(file);
-    updateTransactionReturnCheck(txId, { [field]: dataUrl });
+    await updateTransactionReturnCheck(txId, { [field]: dataUrl });
     showToast(field === 'handoverPhoto' ? 'Seller handover photo updated.' : 'Buyer return photo attached.');
     e.target.value = '';
   };
@@ -1094,9 +1112,8 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
     setAiCheckingId(txId);
     setAiCheckErrorMap((prev) => ({ ...prev, [txId]: '' }));
     try {
-      const res = await fetch('/api/ai/compare-return', {
+      const res = await apiFetch('/api/ai/compare-return', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           resourceName,
           handoverNotes: handoverNotes || '',
@@ -1454,7 +1471,16 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
                             </select>
                             <button
                               type="button"
-                              onClick={() => payDamageFine(tx.id, selectedPay)}
+                              onClick={() =>
+                                setCheckoutReq({
+                                  actionType: 'Fine',
+                                  resourceId: tx.resourceId,
+                                  resourceName: tx.resourceName,
+                                  amountInr: tx.damageFineAmount || 0,
+                                  paymentMethod: selectedPay,
+                                  fineTxId: tx.id,
+                                })
+                              }
                               className="px-3.5 py-1.5 rounded-lg gradient-btn text-white font-bold"
                             >
                               Pay Fine ₹{tx.damageFineAmount} to Owner
@@ -1469,7 +1495,7 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
                         </span>
                         <input
                           type="number"
-                          min={50}
+                          min={1}
                           value={draftFine.amount}
                           onChange={(e) =>
                             setFineInputs({
@@ -1493,14 +1519,14 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
                         />
                         <button
                           type="button"
-                          onClick={() => chargeDamageFine(tx.id, draftFine.amount, draftFine.note)}
+                          onClick={() => void chargeDamageFine(tx.id, draftFine.amount, draftFine.note)}
                           className="px-3 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/40 text-amber-200 font-bold"
                         >
                           Report Return Damage &amp; Charge Fine
                         </button>
                         <button
                           type="button"
-                          onClick={() => updateTransactionStatus(tx.id, 'Returned Clean to Owner', 'Returned')}
+                          onClick={() => void updateTransactionStatus(tx.id, 'Returned Clean to Owner', 'Returned')}
                           className="px-3 py-1 rounded-lg bg-teal-500/20 hover:bg-teal-500/35 border border-teal-400/35 text-teal-200 font-bold"
                         >
                           Returned Clean
@@ -1512,6 +1538,19 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
                         Contact each other directly to settle any damage or fine mutually — do not complain to the website or website creators.
                       </p>
                     )}
+
+                    <div className="mt-2 pt-2 border-t border-white/5 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMediationTxId(tx.id);
+                          document.getElementById('mediation-hub')?.scrollIntoView({ behavior: 'smooth' });
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-400/35 text-amber-200 font-bold"
+                      >
+                        Open Mediation Hub &amp; Fine Calculator →
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1519,6 +1558,17 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
           })}
         </div>
       </div>
+
+      {/* Private Mediation Hub & Fine Calculator */}
+      <MediationHub
+        initialTransactionId={mediationTxId}
+        onPayAgreedFine={(req) => setCheckoutReq(req)}
+      />
+
+      <PaymentCheckoutModal
+        request={checkoutReq}
+        onClose={() => setCheckoutReq(null)}
+      />
     </div>
   );
 }
@@ -1590,7 +1640,6 @@ export function RequestsBoardPage() {
               <input
                 type="number"
                 min={0}
-                max={5000}
                 value={form.budget}
                 onChange={(e) => setForm({ ...form, budget: Number(e.target.value) })}
                 className="px-2 py-2.5 rounded-xl bg-[#0A081C] border border-white/10 text-white font-mono-num"

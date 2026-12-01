@@ -1,22 +1,15 @@
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
-  INITIAL_RESOURCES,
-  INITIAL_REQUESTS,
-  INITIAL_POSTS,
   DEPARTMENTS,
   CATEGORIES as INITIAL_CATEGORIES,
-  ASSETS,
-  PRICE_RULES,
   isPsgCollegeEmail,
   isCreatorEmail,
   isMainCreatorEmail,
-  getCreatorByEmail,
   COLLEGE_INFO,
   MAIN_CREATOR,
 } from '../data/mockData';
 import type {
   StudentUser,
-  RegisteredAccount,
   ResourceItem,
   ResourceRequest,
   CommunityPost,
@@ -26,9 +19,12 @@ import type {
   ModerationReport,
   CrossDeptMatch,
   NegotiationOffer,
-  VisitorLog,
   SearchLog,
   PaymentMethod,
+  PaymentOrder,
+  MediationCase,
+  PublicMetrics,
+  LeaderboardEntry,
   DepartmentCode,
   AcademicYear,
   ResourceAction,
@@ -36,64 +32,12 @@ import type {
   ResourceStatus,
   BorrowLifecycleStatus,
   AiReturnCheckResult,
+  PaymentCheckoutRequest,
+  SellerPayoutAccount,
+  SellerPayoutInput,
 } from '../types';
 
-const STORAGE_KEY = 'resource_psgitech_v7';
-const SESSION_STORAGE_KEY = 'resource_psgitech_session_v1';
-const SESSION_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
-
-interface SavedSession {
-  user: StudentUser;
-  lastActiveAt: number;
-}
-
-function loadValidSession(): StudentUser | null {
-  try {
-    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<SavedSession>;
-    if (!parsed?.user || !isPsgCollegeEmail(parsed.user.email || '')) {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
-      return null;
-    }
-    const lastActive = typeof parsed.lastActiveAt === 'number' ? parsed.lastActiveAt : 0;
-    if (Date.now() - lastActive >= SESSION_TIMEOUT_MS) {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
-      return null;
-    }
-    return parsed.user;
-  } catch {
-    return null;
-  }
-}
-
-function saveSession(student: StudentUser | null) {
-  try {
-    if (!student) {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
-      return;
-    }
-    const payload: SavedSession = { user: student, lastActiveAt: Date.now() };
-    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload));
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-function touchSessionActivity() {
-  try {
-    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Partial<SavedSession>;
-    if (!parsed?.user) return;
-    localStorage.setItem(
-      SESSION_STORAGE_KEY,
-      JSON.stringify({ user: parsed.user, lastActiveAt: Date.now() })
-    );
-  } catch {
-    // Ignore storage errors
-  }
-}
+const PREFS_STORAGE_KEY = 'resource_psgitech_ui_prefs_v1';
 
 interface AddResourceInput {
   id?: string;
@@ -136,12 +80,67 @@ interface RegisterInput {
   semester: string;
 }
 
+export interface CreatePaymentOrderPayload {
+  actionType: 'Purchase' | 'Rent' | 'Fine';
+  resourceId: string;
+  paymentMethod: PaymentMethod;
+  negotiationId?: string;
+  fineTxId?: string;
+  rentWeeks?: number;
+  rentReturnDate?: string;
+  rentMutualNote?: string;
+  buyerPhone?: string;
+  buyerWhatsapp?: string;
+}
+
+export interface CreatePaymentOrderResult {
+  ok: boolean;
+  reused?: boolean;
+  missingGatewayConfig?: boolean;
+  missingVars?: string[];
+  error?: string;
+  order?: PaymentOrder;
+  razorpay?: {
+    keyId: string;
+    orderId: string;
+    amount: number;
+    currency: string;
+    name: string;
+    description: string;
+    prefill: {
+      name: string;
+      email: string;
+      contact: string;
+    };
+  };
+}
+
+interface ScopedServerState {
+  metrics?: PublicMetrics;
+  resources?: ResourceItem[];
+  requests?: ResourceRequest[];
+  posts?: CommunityPost[];
+  categories?: string[];
+  announcement?: string;
+  leaderboard?: LeaderboardEntry[];
+  transactions?: CampusTransaction[];
+  negotiations?: NegotiationOffer[];
+  paymentOrders?: PaymentOrder[];
+  mediationCases?: MediationCase[];
+  notifications?: AppNotification[];
+  messages?: DirectMessage[];
+}
+
 interface AppContextValue {
   user: StudentUser | null;
+  sessionChecked: boolean;
   setUser: React.Dispatch<React.SetStateAction<StudentUser | null>>;
-  registeredAccounts: RegisteredAccount[];
+  apiFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  refreshState: () => Promise<void>;
   isCreator: boolean;
   isMainCreator: boolean;
+  publicMetrics: PublicMetrics;
+  leaderboard: LeaderboardEntry[];
   resources: ResourceItem[];
   requests: ResourceRequest[];
   posts: CommunityPost[];
@@ -150,14 +149,13 @@ interface AppContextValue {
   recentlyViewed: string[];
   transactions: CampusTransaction[];
   negotiations: NegotiationOffer[];
-  visitLogs: VisitorLog[];
-  searchLogs: SearchLog[];
+  paymentOrders: PaymentOrder[];
+  mediationCases: MediationCase[];
   messages: DirectMessage[];
   notifications: AppNotification[];
-  reports: ModerationReport[];
   blockedUsers: string[];
   announcement: string;
-  updateAnnouncement: (text: string) => void;
+  updateAnnouncement: (text: string) => Promise<void>;
   crossDepartmentMatches: CrossDeptMatch[];
   departmentStats: Array<{
     code: DepartmentCode;
@@ -178,25 +176,21 @@ interface AppContextValue {
   toggleWishlist: (id: string) => void;
   trackView: (id: string) => void;
   recordSearchLog: (query: string, department?: string, category?: string) => void;
-  addOrUpdateResource: (form: AddResourceInput) => boolean;
-  updateResourceStatus: (id: string, status: ResourceStatus) => void;
-  deleteResource: (id: string) => void;
+  addOrUpdateResource: (form: AddResourceInput) => Promise<boolean>;
+  updateResourceStatus: (id: string, status: ResourceStatus) => Promise<void>;
+  deleteResource: (id: string) => Promise<void>;
   createTransaction: (
     resource: ResourceItem,
-    type: 'Purchase' | 'Rent' | 'Donate' | 'Borrow' | 'Exchange',
+    type: 'Donate' | 'Borrow' | 'Exchange',
     extra?: {
       note?: string;
       counterOffer?: string;
       returnDate?: string;
-      rentDuration?: string;
-      totalAmount?: number;
       buyerPhone?: string;
       buyerWhatsapp?: string;
-      paymentMethod?: PaymentMethod;
-      paymentReference?: string;
     }
-  ) => void;
-  updateTransactionStatus: (txId: string, status: string, borrowStatus?: BorrowLifecycleStatus) => void;
+  ) => Promise<boolean>;
+  updateTransactionStatus: (txId: string, status: string, borrowStatus?: BorrowLifecycleStatus) => Promise<void>;
   updateTransactionReturnCheck: (
     txId: string,
     updates: {
@@ -204,95 +198,139 @@ interface AppContextValue {
       returnPhoto?: string;
       aiReturnCheck?: AiReturnCheckResult;
     }
+  ) => Promise<void>;
+  chargeDamageFine: (txId: string, fineAmount: number, damageNote: string) => Promise<boolean>;
+  createPaymentOrder: (payload: CreatePaymentOrderPayload) => Promise<CreatePaymentOrderResult>;
+  verifyRazorpayPayment: (payload: {
+    orderId: string;
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+  }) => Promise<{ ok: boolean; error?: string; order?: PaymentOrder; transaction?: CampusTransaction }>;
+  cancelPaymentOrder: (orderId: string) => Promise<void>;
+  failPaymentOrder: (orderId: string, reason: string) => Promise<void>;
+  pollPaymentOrderStatus: (orderId: string) => Promise<{ ok: boolean; order?: PaymentOrder }>;
+  quickCheckoutRequest: PaymentCheckoutRequest | null;
+  openQuickCheckout: (
+    item: ResourceItem,
+    options?: {
+      negotiationId?: string;
+      amountInr?: number;
+      rentWeeks?: number;
+      rentReturnDate?: string;
+      rentMutualNote?: string;
+      paymentMethod?: PaymentMethod;
+      buyerPhone?: string;
+      buyerWhatsapp?: string;
+    }
   ) => void;
-  chargeDamageFine: (txId: string, fineAmount: number, damageNote: string) => void;
-  payDamageFine: (txId: string, paymentMethod: PaymentMethod) => void;
+  closeQuickCheckout: () => void;
+  saveSellerPayoutAccount: (
+    input: SellerPayoutInput
+  ) => Promise<{ ok: boolean; error?: string; payoutAccount?: SellerPayoutAccount }>;
   submitNegotiation: (
     resource: ResourceItem,
     offeredPrice: number,
     message: string,
     buyerPhone?: string,
     buyerWhatsapp?: string
-  ) => boolean;
-  respondNegotiation: (negId: string, status: NegotiationOffer['status'], counterPrice?: number) => void;
-  addReview: (resourceId: string, rating: number, text: string) => void;
-  addRequest: (reqForm: Omit<ResourceRequest, 'id' | 'requesterName' | 'createdAt' | 'responses'>) => void;
-  respondToRequest: (reqId: string) => void;
-  addPost: (postForm: { title: string; body: string; channel: string; type: string }) => void;
-  likePost: (postId: string) => void;
-  addComment: (postId: string, text: string) => void;
-  sendMessage: (withName: string, text: string) => void;
+  ) => Promise<boolean>;
+  respondNegotiation: (
+    negId: string,
+    status: NegotiationOffer['status'],
+    counterPrice?: number,
+    message?: string
+  ) => Promise<boolean>;
+  initiateMediation: (transactionId: string) => Promise<MediationCase | null>;
+  sendMediationMessage: (caseId: string, text: string, suggestedFineAmount?: number) => Promise<boolean>;
+  acceptMediationFine: (caseId: string, amount?: number) => Promise<boolean>;
+  addReview: (resourceId: string, rating: number, text: string) => Promise<void>;
+  addRequest: (reqForm: Omit<ResourceRequest, 'id' | 'requesterName' | 'createdAt' | 'responses'>) => Promise<void>;
+  respondToRequest: (reqId: string) => Promise<void>;
+  addPost: (postForm: { title: string; body: string; channel: string; type: string }) => Promise<void>;
+  likePost: (postId: string) => Promise<void>;
+  addComment: (postId: string, text: string) => Promise<void>;
+  sendMessage: (withName: string, text: string) => Promise<void>;
   blockUser: (name: string) => void;
-  addReport: (target: string, reason: string) => void;
-  resolveReport: (id: string) => void;
-  addCategory: (name: string) => void;
-  toggleVerifyAccount: (email: string) => void;
+  addReport: (target: string, reason: string) => Promise<void>;
+  resolveReport: (id: string) => Promise<void>;
+  addCategory: (name: string) => Promise<void>;
   updateAccountDetails: (
     targetEmail: string,
-    updates: Partial<
-      Pick<
-        RegisteredAccount,
-        | 'name'
-        | 'regNo'
-        | 'department'
-        | 'academicYear'
-        | 'semester'
-        | 'phone'
-        | 'whatsapp'
-        | 'greenPoints'
-        | 'verified'
-        | 'password'
-        | 'bio'
-      >
-    >
-  ) => boolean;
+    updates: Partial<{
+      name: string;
+      regNo: string;
+      department: DepartmentCode;
+      academicYear: AcademicYear;
+      semester: string;
+      phone: string;
+      whatsapp: string;
+      greenPoints: number;
+      verified: boolean;
+      password: string;
+      bio: string;
+    }>
+  ) => Promise<boolean>;
   markNotificationsRead: () => void;
   loggedInMembersCount: number;
+  totalRegisteredUsers: number;
   registerAccount: (form: RegisterInput) => Promise<{ ok: boolean; error?: string }>;
   loginWithPassword: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   requestPasswordReset: (email: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
-  resetPasswordWithCode: (email: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
-  logoutUser: () => void;
+  resetPasswordWithCode: (email: string, code: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
+  logoutUser: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const loadSaved = () => {
+  const loadUiPrefs = () => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      return raw ? JSON.parse(raw) : null;
+      const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
     } catch {
-      return null;
+      return {};
     }
   };
+  const prefs = useMemo(() => loadUiPrefs(), []);
 
-  const saved = loadSaved();
+  // In-memory auth token only (never persisted to localStorage) + HttpOnly cookie from server
+  const authTokenRef = useRef<string | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
 
-  // Keep user signed in across page reloads; require re-login if closed/inactive for 10+ minutes
-  const [user, setUser] = useState<StudentUser | null>(() => loadValidSession());
-  const [registeredAccounts, setRegisteredAccounts] = useState<RegisteredAccount[]>(
-    saved?.registeredAccounts ?? []
-  );
-  const [resources, setResources] = useState<ResourceItem[]>(saved?.resources ?? INITIAL_RESOURCES);
-  const [requests, setRequests] = useState<ResourceRequest[]>(saved?.requests ?? INITIAL_REQUESTS);
-  const [posts, setPosts] = useState<CommunityPost[]>(saved?.posts ?? INITIAL_POSTS);
-  const [categories, setCategories] = useState<string[]>(saved?.categories ?? INITIAL_CATEGORIES);
-  const [wishlist, setWishlist] = useState<string[]>(saved?.wishlist ?? []);
-  const [recentlyViewed, setRecentlyViewed] = useState<string[]>(saved?.recentlyViewed ?? []);
-  const [blockedUsers, setBlockedUsers] = useState<string[]>(saved?.blockedUsers ?? []);
+  const [user, setUser] = useState<StudentUser | null>(null);
+  const [sessionChecked, setSessionChecked] = useState(false);
 
-  // Real member-only logs & transactions (no fake/demo user records)
-  const [visitLogs, setVisitLogs] = useState<VisitorLog[]>(saved?.visitLogs ?? []);
-  const [searchLogs, setSearchLogs] = useState<SearchLog[]>(saved?.searchLogs ?? []);
-  const [negotiations, setNegotiations] = useState<NegotiationOffer[]>(saved?.negotiations ?? []);
-  const [transactions, setTransactions] = useState<CampusTransaction[]>(saved?.transactions ?? []);
-  const [messages, setMessages] = useState<DirectMessage[]>(saved?.messages ?? []);
-  const [notifications, setNotifications] = useState<AppNotification[]>(saved?.notifications ?? []);
-  const [reports, setReports] = useState<ModerationReport[]>(saved?.reports ?? []);
+  const [publicMetrics, setPublicMetrics] = useState<PublicMetrics>({
+    totalRegisteredUsers: 0,
+    activeLoggedInUsers: 0,
+    totalActiveSessions: 0,
+    totalListings: 0,
+    totalOrders: 0,
+  });
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [resources, setResources] = useState<ResourceItem[]>([]);
+  const [requests, setRequests] = useState<ResourceRequest[]>([]);
+  const [posts, setPosts] = useState<CommunityPost[]>([]);
+  const [categories, setCategories] = useState<string[]>(INITIAL_CATEGORIES);
+  const [transactions, setTransactions] = useState<CampusTransaction[]>([]);
+  const [negotiations, setNegotiations] = useState<NegotiationOffer[]>([]);
+  const [paymentOrders, setPaymentOrders] = useState<PaymentOrder[]>([]);
+  const [mediationCases, setMediationCases] = useState<MediationCase[]>([]);
+  const [messages, setMessages] = useState<DirectMessage[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [quickCheckoutRequest, setQuickCheckoutRequest] = useState<PaymentCheckoutRequest | null>(null);
   const [announcement, setAnnouncement] = useState<string>(
-    saved?.announcement ??
-      'Exclusively for PSG Institute of Technology and Applied Research (@psgitech.ac.in) · GPay, PhonePe, Paytm & UPI Accepted · Direct Phone & WhatsApp Contact.'
+    'Exclusively for PSG Institute of Technology and Applied Research (@psgitech.ac.in) · GPay, PhonePe, Paytm & UPI Accepted · Direct Phone & WhatsApp Contact.'
+  );
+
+  // Local non-sensitive UI preferences
+  const [wishlist, setWishlist] = useState<string[]>(Array.isArray(prefs?.wishlist) ? prefs.wishlist : []);
+  const [recentlyViewed, setRecentlyViewed] = useState<string[]>(
+    Array.isArray(prefs?.recentlyViewed) ? prefs.recentlyViewed : []
+  );
+  const [blockedUsers, setBlockedUsers] = useState<string[]>(
+    Array.isArray(prefs?.blockedUsers) ? prefs.blockedUsers : []
   );
 
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error'; id: number } | null>(null);
@@ -301,274 +339,265 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const isCreator = isCreatorEmail(user?.email);
   const isMainCreator = isMainCreatorEmail(user?.email);
 
-  const bootstrappedRef = React.useRef(false);
-  const skipNextPushRef = React.useRef(false);
-
-  // Sync user session + 10-minute inactivity / closed-site timeout
-  useEffect(() => {
-    saveSession(user);
-    if (!user) return;
-
-    let lastTouch = Date.now();
-    const recordActivity = () => {
-      const now = Date.now();
-      if (now - lastTouch >= 5000) {
-        lastTouch = now;
-        touchSessionActivity();
-      }
-    };
-
-    const checkExpiry = () => {
-      try {
-        const raw = localStorage.getItem(SESSION_STORAGE_KEY);
-        if (!raw) {
-          setUser(null);
-          return true;
-        }
-        const parsed = JSON.parse(raw) as Partial<SavedSession>;
-        const lastActive = typeof parsed?.lastActiveAt === 'number' ? parsed.lastActiveAt : 0;
-        if (Date.now() - lastActive >= SESSION_TIMEOUT_MS) {
-          localStorage.removeItem(SESSION_STORAGE_KEY);
-          setUser(null);
-          showToast('Session expired after 10 minutes of inactivity. Please sign in again.', 'error');
-          return true;
-        }
-      } catch {
-        // Ignore parse errors
-      }
-      return false;
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        if (!checkExpiry()) {
-          touchSessionActivity();
-        }
-      } else {
-        touchSessionActivity();
-      }
-    };
-
-    const onBeforeUnload = () => {
-      touchSessionActivity();
-    };
-
-    window.addEventListener('pointerdown', recordActivity, { passive: true });
-    window.addEventListener('keydown', recordActivity, { passive: true });
-    window.addEventListener('scroll', recordActivity, { passive: true });
-    window.addEventListener('beforeunload', onBeforeUnload);
-    window.addEventListener('pagehide', onBeforeUnload);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-
-    const expiryInterval = window.setInterval(() => {
-      checkExpiry();
-    }, 15000);
-
-    return () => {
-      window.removeEventListener('pointerdown', recordActivity);
-      window.removeEventListener('keydown', recordActivity);
-      window.removeEventListener('scroll', recordActivity);
-      window.removeEventListener('beforeunload', onBeforeUnload);
-      window.removeEventListener('pagehide', onBeforeUnload);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.clearInterval(expiryInterval);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.email]);
-
-  const applyServerState = (serverState: {
-    registeredAccounts?: RegisteredAccount[];
-    visitLogs?: VisitorLog[];
-    resources?: ResourceItem[];
-    requests?: ResourceRequest[];
-    posts?: CommunityPost[];
-    categories?: string[];
-    transactions?: CampusTransaction[];
-    negotiations?: NegotiationOffer[];
-    searchLogs?: SearchLog[];
-    messages?: DirectMessage[];
-    notifications?: AppNotification[];
-    reports?: ModerationReport[];
-    announcement?: string;
-  }) => {
-    skipNextPushRef.current = true;
-    if (Array.isArray(serverState.registeredAccounts)) {
-      setRegisteredAccounts(serverState.registeredAccounts);
-    }
-    if (Array.isArray(serverState.visitLogs)) {
-      setVisitLogs(serverState.visitLogs);
-    }
-    if (Array.isArray(serverState.resources)) {
-      setResources(serverState.resources);
-    }
-    if (Array.isArray(serverState.requests)) {
-      setRequests(serverState.requests);
-    }
-    if (Array.isArray(serverState.posts)) {
-      setPosts(serverState.posts);
-    }
-    if (Array.isArray(serverState.categories) && serverState.categories.length > 0) {
-      setCategories(serverState.categories);
-    }
-    if (Array.isArray(serverState.transactions)) {
-      setTransactions(serverState.transactions);
-    }
-    if (Array.isArray(serverState.negotiations)) {
-      setNegotiations(serverState.negotiations);
-    }
-    if (Array.isArray(serverState.searchLogs)) {
-      setSearchLogs(serverState.searchLogs);
-    }
-    if (Array.isArray(serverState.messages)) {
-      setMessages(serverState.messages);
-    }
-    if (Array.isArray(serverState.notifications)) {
-      setNotifications(serverState.notifications);
-    }
-    if (Array.isArray(serverState.reports)) {
-      setReports(serverState.reports);
-    }
-    if (typeof serverState.announcement === 'string') {
-      setAnnouncement(serverState.announcement);
-    }
-  };
-
-  // Initial merge/bootstrap with shared backend + periodic live sync across browsers/devices
-  useEffect(() => {
-    let active = true;
-
-    const bootstrap = async () => {
-      try {
-        const res = await fetch('/api/campus-state/bootstrap', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            registeredAccounts: saved?.registeredAccounts ?? [],
-            visitLogs: saved?.visitLogs ?? [],
-            resources: saved?.resources ?? [],
-            requests: saved?.requests ?? [],
-            posts: saved?.posts ?? [],
-            transactions: saved?.transactions ?? [],
-            negotiations: saved?.negotiations ?? [],
-          }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (active && data?.ok && data?.state) {
-            applyServerState(data.state);
-          }
-        }
-      } catch {
-        // Offline / fallback to local state
-      } finally {
-        if (active) {
-          bootstrappedRef.current = true;
-        }
-      }
-    };
-
-    bootstrap();
-
-    const intervalId = window.setInterval(async () => {
-      if (!bootstrappedRef.current) return;
-      try {
-        const res = await fetch('/api/campus-state');
-        if (res.ok) {
-          const data = await res.json();
-          if (active && data?.ok && data?.state) {
-            applyServerState(data.state);
-          }
-        }
-      } catch {
-        // Ignore transient polling errors
-      }
-    }, 3500);
-
-    return () => {
-      active = false;
-      window.clearInterval(intervalId);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  const showToast = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
+    const id = Date.now() + Math.random();
+    setToast({ msg, type, id });
+    window.setTimeout(() => {
+      setToast((curr) => (curr?.id === id ? null : curr));
+    }, 3800);
   }, []);
 
   useEffect(() => {
     try {
       localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          registeredAccounts,
-          resources,
-          requests,
-          posts,
-          categories,
-          wishlist,
-          recentlyViewed,
-          blockedUsers,
-          transactions,
-          negotiations,
-          visitLogs,
-          searchLogs,
-          messages,
-          notifications,
-          reports,
-          announcement,
-        })
+        PREFS_STORAGE_KEY,
+        JSON.stringify({ wishlist, recentlyViewed, blockedUsers })
       );
     } catch {
-      // Ignore storage quota errors
+      // Ignore storage errors
     }
+  }, [wishlist, recentlyViewed, blockedUsers]);
 
-    if (!bootstrappedRef.current) return;
-    if (skipNextPushRef.current) {
-      skipNextPushRef.current = false;
-      return;
+  const apiFetch = useCallback(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers || {});
+    headers.set('X-Requested-With', 'RE-SOURCE');
+    if (init.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
     }
-
-    fetch('/api/campus-state', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        resources,
-        requests,
-        posts,
-        categories,
-        transactions,
-        negotiations,
-        searchLogs,
-        messages,
-        notifications,
-        reports,
-        announcement,
-      }),
-    }).catch(() => {
-      // Ignore network errors; localStorage retains state
+    if (authTokenRef.current && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${authTokenRef.current}`);
+    }
+    return fetch(input, {
+      ...init,
+      headers,
+      credentials: 'include',
     });
-  }, [
-    registeredAccounts,
-    resources,
-    requests,
-    posts,
-    categories,
-    wishlist,
-    recentlyViewed,
-    blockedUsers,
-    transactions,
-    negotiations,
-    visitLogs,
-    searchLogs,
-    messages,
-    notifications,
-    reports,
-    announcement,
-  ]);
+  }, []);
 
-  const showToast = (msg: string, type: 'success' | 'error' = 'success') => {
-    const id = Date.now();
-    setToast({ msg, type, id });
-    window.setTimeout(() => {
-      setToast((curr) => (curr?.id === id ? null : curr));
-    }, 3600);
-  };
+  const applyServerState = useCallback((serverState?: ScopedServerState) => {
+    if (!serverState) return;
+    if (serverState.metrics) setPublicMetrics(serverState.metrics);
+    if (Array.isArray(serverState.resources)) setResources(serverState.resources);
+    if (Array.isArray(serverState.requests)) setRequests(serverState.requests);
+    if (Array.isArray(serverState.posts)) setPosts(serverState.posts);
+    if (Array.isArray(serverState.categories) && serverState.categories.length > 0) {
+      setCategories(serverState.categories);
+    }
+    if (typeof serverState.announcement === 'string') setAnnouncement(serverState.announcement);
+    if (Array.isArray(serverState.leaderboard)) setLeaderboard(serverState.leaderboard);
+    if (Array.isArray(serverState.transactions)) setTransactions(serverState.transactions);
+    if (Array.isArray(serverState.negotiations)) setNegotiations(serverState.negotiations);
+    if (Array.isArray(serverState.paymentOrders)) setPaymentOrders(serverState.paymentOrders);
+    if (Array.isArray(serverState.mediationCases)) setMediationCases(serverState.mediationCases);
+    if (Array.isArray(serverState.notifications)) setNotifications(serverState.notifications);
+    if (Array.isArray(serverState.messages)) setMessages(serverState.messages);
+  }, []);
+
+  const clearAuthLocal = useCallback(() => {
+    authTokenRef.current = null;
+    setUser(null);
+    setTransactions([]);
+    setNegotiations([]);
+    setPaymentOrders([]);
+    setMediationCases([]);
+    setNotifications([]);
+  }, []);
+
+  const refreshState = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/campus-state');
+      if (res.status === 401) {
+        clearAuthLocal();
+        return;
+      }
+      const data = await res.json();
+      if (res.ok && data?.ok && data?.state) {
+        applyServerState(data.state);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, [apiFetch, applyServerState, clearAuthLocal]);
+
+  // Initial session restoration (survives page refresh; expires after 10 min inactivity)
+  useEffect(() => {
+    let active = true;
+    const initSession = async () => {
+      try {
+        const res = await apiFetch('/api/auth/session');
+        const data = await res.json();
+        if (!active) return;
+        if (data?.metrics) setPublicMetrics(data.metrics);
+        if (data?.authenticated && data?.user) {
+          if (data.token) authTokenRef.current = data.token;
+          setUser(data.user);
+          if (data.state) applyServerState(data.state);
+        } else {
+          clearAuthLocal();
+        }
+      } catch {
+        // Ignore network error on initial load
+      } finally {
+        if (active) setSessionChecked(true);
+      }
+    };
+
+    initSession();
+    return () => {
+      active = false;
+    };
+  }, [apiFetch, applyServerState, clearAuthLocal]);
+
+  // Real-time WebSocket connection + public metrics sync
+  useEffect(() => {
+    let cancelled = false;
+    let reconnectTimer: number | undefined;
+    let attempt = 0;
+
+    const connect = () => {
+      if (cancelled) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws`;
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        attempt = 0;
+        if (authTokenRef.current) {
+          ws.send(JSON.stringify({ type: 'auth', token: authTokenRef.current }));
+        }
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(String(evt.data)) as {
+            type?: string;
+            topic?: string;
+            metrics?: PublicMetrics;
+          };
+          if (msg.metrics) {
+            setPublicMetrics(msg.metrics);
+          }
+          if (msg.type === 'state:changed' && authTokenRef.current) {
+            if (msg.topic !== 'metrics') {
+              void refreshState();
+            }
+          }
+        } catch {
+          // Ignore malformed WS message
+        }
+      };
+
+      ws.onclose = () => {
+        if (wsRef.current === ws) wsRef.current = null;
+        if (cancelled) return;
+        attempt = Math.min(attempt + 1, 5);
+        const delay = Math.min(15000, 1000 * Math.pow(2, attempt));
+        reconnectTimer = window.setTimeout(connect, delay);
+      };
+
+      ws.onerror = () => {
+        // Close will trigger reconnect
+      };
+    };
+
+    connect();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, [refreshState]);
+
+  // Authenticate existing WS whenever user logs in
+  useEffect(() => {
+    if (user && authTokenRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'auth', token: authTokenRef.current }));
+    }
+  }, [user]);
+
+  // Sliding 10-minute session heartbeat, visibility expiry check, and fallback sync
+  useEffect(() => {
+    if (!user) {
+      const publicTimer = window.setInterval(async () => {
+        try {
+          const res = await fetch('/api/public-metrics');
+          const data = await res.json();
+          if (data?.ok && data?.metrics) setPublicMetrics(data.metrics);
+        } catch {
+          // Ignore
+        }
+      }, 10000);
+      return () => window.clearInterval(publicTimer);
+    }
+
+    let lastActivityAt = Date.now();
+    let lastHeartbeatAt = Date.now();
+
+    const markActivity = () => {
+      const now = Date.now();
+      lastActivityAt = now;
+      if (now - lastHeartbeatAt >= 45000) {
+        lastHeartbeatAt = now;
+        void apiFetch('/api/auth/heartbeat', { method: 'POST' })
+          .then(async (res) => {
+            if (res.status === 401) {
+              clearAuthLocal();
+              showToast('Session expired after 10 minutes of inactivity. Please sign in again.', 'error');
+              return;
+            }
+            const data = await res.json();
+            if (data?.metrics) setPublicMetrics(data.metrics);
+          })
+          .catch(() => {});
+      }
+    };
+
+    const verifySessionStillActive = async () => {
+      try {
+        const res = await apiFetch('/api/auth/session');
+        const data = await res.json();
+        if (data?.metrics) setPublicMetrics(data.metrics);
+        if (!data?.authenticated) {
+          clearAuthLocal();
+          showToast('Session expired after 10 minutes of inactivity. Please sign in again.', 'error');
+        } else if (data?.state) {
+          applyServerState(data.state);
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void verifySessionStillActive();
+      }
+    };
+
+    window.addEventListener('pointerdown', markActivity, { passive: true });
+    window.addEventListener('keydown', markActivity, { passive: true });
+    window.addEventListener('scroll', markActivity, { passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    const syncInterval = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastActivityAt >= 10 * 60 * 1000) {
+        void verifySessionStillActive();
+      } else {
+        void refreshState();
+      }
+    }, 8000);
+
+    return () => {
+      window.removeEventListener('pointerdown', markActivity);
+      window.removeEventListener('keydown', markActivity);
+      window.removeEventListener('scroll', markActivity);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.clearInterval(syncInterval);
+    };
+  }, [user, apiFetch, applyServerState, clearAuthLocal, refreshState, showToast]);
 
   const requirePsgUser = () => {
     if (!user || !isPsgCollegeEmail(user.email)) {
@@ -593,74 +622,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return true;
   };
 
-  const recordVisitor = (student: StudentUser) => {
-    const stamp = new Date().toISOString().replace('T', ' ').slice(0, 16);
-    setVisitLogs((prev) => {
-      const idx = prev.findIndex((v) => v.email.toLowerCase() === student.email.toLowerCase());
-      if (idx >= 0) {
-        const updated = [...prev];
-        updated[idx] = {
-          ...updated[idx],
-          name: student.name,
-          department: student.department,
-          phone: student.phone || updated[idx].phone,
-          whatsapp: student.whatsapp || updated[idx].whatsapp,
-          visitCount: updated[idx].visitCount + 1,
-          lastVisitedAt: stamp,
-        };
-        return updated;
-      }
-      return [
-        {
-          email: student.email,
-          name: student.name,
-          department: student.department,
-          phone: student.phone,
-          whatsapp: student.whatsapp,
-          visitCount: 1,
-          lastVisitedAt: stamp,
-        },
-        ...prev,
-      ];
-    });
-  };
-
   const recordSearchLog = (query: string, department = 'All', category = 'All') => {
     if (!user) return;
     const trimmed = query.trim();
     if (!trimmed && department === 'All' && category === 'All') return;
-    const entry: SearchLog = {
-      id: `srch-${Date.now()}`,
-      userName: user.name,
-      userEmail: user.email,
-      query: trimmed || `[Filter] Dept: ${department}, Cat: ${category}`,
-      department,
-      category,
-      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16),
-    };
-    setSearchLogs((prev) => [entry, ...prev].slice(0, 100));
+    void apiFetch('/api/search-logs', {
+      method: 'POST',
+      body: JSON.stringify({ query: trimmed, department, category }),
+    }).catch(() => {});
   };
-
-  // Keep user profile edits synced with registeredAccounts and visitor logs
-  useEffect(() => {
-    if (!user) return;
-    setRegisteredAccounts((prev) =>
-      prev.map((acc) =>
-        acc.email.toLowerCase() === user.email.toLowerCase()
-          ? {
-              ...acc,
-              name: user.name,
-              department: user.department,
-              academicYear: user.academicYear,
-              semester: user.semester,
-              phone: user.phone || acc.phone,
-              whatsapp: user.whatsapp || acc.whatsapp,
-              greenPoints: user.greenPoints,
-            }
-          : acc
-      )
-    );
-  }, [user]);
 
   // Automatic Cross-Department Matching Engine
   const crossDepartmentMatches = useMemo<CrossDeptMatch[]>(() => {
@@ -708,18 +678,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }));
   }, [resources]);
 
-  const loggedInMembersCount = useMemo(() => {
-    const uniqueEmails = new Set<string>();
-    registeredAccounts.forEach((acc) => {
-      if (acc.email) uniqueEmails.add(acc.email.trim().toLowerCase());
-    });
-    visitLogs.forEach((v) => {
-      if (v.email) uniqueEmails.add(v.email.trim().toLowerCase());
-    });
-    if (user?.email) uniqueEmails.add(user.email.trim().toLowerCase());
-    return uniqueEmails.size;
-  }, [registeredAccounts, visitLogs, user]);
-
   const toggleWishlist = (id: string) => {
     if (!requirePsgUser()) return;
     setWishlist((prev) => {
@@ -731,311 +689,174 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const trackView = (id: string) => {
     setRecentlyViewed((prev) => [id, ...prev.filter((x) => x !== id)].slice(0, 8));
-    setResources((prev) => prev.map((r) => (r.id === id ? { ...r, views: r.views + 1 } : r)));
+    if (user) {
+      void apiFetch(`/api/resources/${encodeURIComponent(id)}/view`, { method: 'POST' }).catch(() => {});
+    }
   };
 
-  const addOrUpdateResource = (form: AddResourceInput): boolean => {
+  // --- Resource CRUD (No arbitrary min/max price caps) ---
+  const addOrUpdateResource = async (form: AddResourceInput): Promise<boolean> => {
     if (!requirePsgUser() || !user) return false;
-    const originalPrice = Number(form.originalPrice) || 0;
-    const expectedPrice = form.action === 'Sell' || form.action === 'Rent' ? Number(form.price) || 0 : 0;
+    const originalPrice = Number(form.originalPrice);
+    if (!Number.isFinite(originalPrice) || originalPrice < 0) {
+      showToast('Original retail MRP must be a valid non-negative number.', 'error');
+      return false;
+    }
+
+    const expectedPrice = form.action === 'Sell' || form.action === 'Rent' ? Number(form.price) : 0;
+    if ((form.action === 'Sell' || form.action === 'Rent') && (!Number.isFinite(expectedPrice) || expectedPrice <= 0)) {
+      showToast('Please enter a valid positive price in ₹.', 'error');
+      return false;
+    }
+
     const sellerPhone = (form.sellerPhone ?? user.phone ?? '').trim();
     const sellerWhatsapp = (form.sellerWhatsapp ?? user.whatsapp ?? sellerPhone).trim();
-
     if (!sellerPhone || !sellerWhatsapp) {
       showToast('Please enter both your Phone Number and WhatsApp Number so buyers can contact you.', 'error');
       return false;
     }
 
-    if (sellerPhone !== user.phone || sellerWhatsapp !== user.whatsapp) {
-      setUser((u) => (u ? { ...u, phone: sellerPhone, whatsapp: sellerWhatsapp } : u));
-    }
-
-    if (form.action === 'Sell' && originalPrice > 0 && expectedPrice >= originalPrice) {
-      showToast(
-        `Selling price (₹${expectedPrice}) should be affordable and lower than Original MRP (₹${originalPrice}).`,
-        'error'
-      );
-      return false;
-    }
-
-    if ((form.action === 'Sell' || form.action === 'Rent') && expectedPrice > PRICE_RULES.HARD_CAMPUS_CAP_INR) {
-      showToast(`Price exceeds campus affordability ceiling of ₹${PRICE_RULES.HARD_CAMPUS_CAP_INR}.`, 'error');
-      return false;
-    }
-
-    if (form.id) {
-      setResources((prev) =>
-        prev.map((r) =>
-          r.id === form.id
-            ? {
-                ...r,
-                name: form.name,
-                description: form.description,
-                category: form.category,
-                images: form.images && form.images.length > 0 ? form.images : r.images,
-                videos: form.videos ?? r.videos,
-                originalPrice,
-                price: expectedPrice,
-                negotiable: form.negotiable ?? r.negotiable,
-                rentPeriodUnit: form.action === 'Rent' ? form.rentPeriodUnit || 'week' : undefined,
-                rentMaxDuration: form.action === 'Rent' ? form.rentMaxDuration || 'Up to 1 Semester' : undefined,
-                damageFineAmount: form.action === 'Rent' ? Number(form.damageFineAmount) || 300 : undefined,
-                damageFinePolicy:
-                  form.action === 'Rent'
-                    ? form.damageFinePolicy?.trim() ||
-                      'If the rented resource is damaged, the buyer must pay the damage fine to the seller.'
-                    : undefined,
-                sellerPhone,
-                sellerWhatsapp,
-                condition: form.condition,
-                department: form.department,
-                academicYear: form.academicYear,
-                semester: form.semester,
-                quantity: Number(form.quantity) || 1,
-                action: form.action,
-                deposit: form.action === 'Borrow' || form.action === 'Rent' ? Number(form.deposit) || 0 : 0,
-                borrowDuration: form.action === 'Borrow' ? form.borrowDuration || '14 Days' : '',
-                borrowConditions:
-                  form.action === 'Borrow' || form.action === 'Rent' ? form.borrowConditions || '' : '',
-                availabilityWindow:
-                  form.action === 'Borrow' || form.action === 'Rent' ? form.availabilityWindow || '' : '',
-                exchangeFor: form.action === 'Exchange' ? form.exchangeFor || '' : '',
-              }
-            : r
-        )
-      );
-      showToast('Listing updated successfully.');
+    try {
+      const url = form.id ? `/api/resources/${encodeURIComponent(form.id)}` : '/api/resources';
+      const method = form.id ? 'PATCH' : 'POST';
+      const res = await apiFetch(url, {
+        method,
+        body: JSON.stringify({
+          ...form,
+          originalPrice,
+          price: expectedPrice,
+          sellerPhone,
+          sellerWhatsapp,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not save listing.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      if (sellerPhone !== user.phone || sellerWhatsapp !== user.whatsapp) {
+        setUser((u) => (u ? { ...u, phone: sellerPhone, whatsapp: sellerWhatsapp } : u));
+      }
+      if (!form.id) {
+        const pts = form.action === 'Donate' ? 100 : 50;
+        setUser((u) => (u ? { ...u, greenPoints: u.greenPoints + pts } : u));
+        showToast(`Resource published across all 10 departments! Earned +${pts} Green Points.`);
+      } else {
+        showToast('Listing updated successfully.');
+      }
       return true;
+    } catch {
+      showToast('Network error saving listing. Please try again.', 'error');
+      return false;
     }
-
-    const fallbackImg = form.category.includes('Calculator')
-      ? ASSETS.calculator
-      : form.category.includes('Drawing')
-      ? ASSETS.drafting
-      : form.category.includes('Mechanical')
-      ? ASSETS.caliper
-      : form.category.includes('Design')
-      ? ASSETS.design
-      : form.category.includes('Book')
-      ? ASSETS.books
-      : form.category.includes('Lab')
-      ? ASSETS.lab
-      : form.category.includes('Civil')
-      ? ASSETS.civil
-      : form.category.includes('Notes')
-      ? ASSETS.notes
-      : form.category.includes('Sport')
-      ? ASSETS.sports
-      : ASSETS.arduino;
-
-    const newItem: ResourceItem = {
-      id: `res-${Date.now()}`,
-      name: form.name,
-      description: form.description,
-      category: form.category,
-      images: form.images && form.images.length > 0 ? form.images : [fallbackImg],
-      videos: form.videos?.filter(Boolean) || [],
-      originalPrice,
-      price: expectedPrice,
-      negotiable: form.negotiable ?? true,
-      rentPeriodUnit: form.action === 'Rent' ? form.rentPeriodUnit || 'week' : undefined,
-      rentMaxDuration: form.action === 'Rent' ? form.rentMaxDuration || 'Up to 1 Semester' : undefined,
-      damageFineAmount: form.action === 'Rent' ? Number(form.damageFineAmount) || 300 : undefined,
-      damageFinePolicy:
-        form.action === 'Rent'
-          ? form.damageFinePolicy?.trim() ||
-            'If the rented resource is damaged, the buyer must pay the damage fine to the seller.'
-          : undefined,
-      deposit: form.action === 'Borrow' || form.action === 'Rent' ? Number(form.deposit) || 0 : 0,
-      borrowDuration: form.action === 'Borrow' ? form.borrowDuration || '14 Days' : '',
-      borrowConditions:
-        form.action === 'Borrow' || form.action === 'Rent'
-          ? form.borrowConditions || 'Return clean and working on PSG iTech campus.'
-          : '',
-      availabilityWindow:
-        form.action === 'Borrow' || form.action === 'Rent' ? form.availabilityWindow || 'Available Immediately' : '',
-      exchangeFor: form.action === 'Exchange' ? form.exchangeFor || 'Open to cross-dept swaps' : '',
-      condition: form.condition,
-      department: form.department,
-      academicYear: form.academicYear,
-      semester: form.semester,
-      quantity: Number(form.quantity) || 1,
-      action: form.action,
-      sellerId: user.id,
-      sellerName: user.name,
-      sellerEmail: user.email,
-      sellerPhone,
-      sellerWhatsapp,
-      sellerRating: 5.0,
-      verified: true,
-      status: 'Available',
-      views: 1,
-      createdAt: new Date().toISOString().slice(0, 10),
-      tags: form.name.toLowerCase().split(/\s+/).slice(0, 5),
-    };
-
-    setResources((prev) => [newItem, ...prev]);
-    const pts = form.action === 'Donate' ? 100 : 50;
-    setUser((u) => (u ? { ...u, greenPoints: u.greenPoints + pts } : u));
-    setNotifications((prev) => [
-      {
-        id: `not-${Date.now()}`,
-        text: `Published "${newItem.name}" (${newItem.action}). Earned +${pts} Green Points.`,
-        unread: true,
-        time: 'Just now',
-      },
-      ...prev,
-    ]);
-    showToast(`Resource published! Earned +${pts} Green Points.`);
-    return true;
   };
 
-  const updateResourceStatus = (id: string, status: ResourceStatus) => {
-    setResources((prev) =>
-      prev.map((r) =>
-        r.id === id
-          ? {
-              ...r,
-              status,
-              quantity: status === 'Sold' ? 0 : status === 'Available' && r.quantity === 0 ? 1 : r.quantity,
-            }
-          : r
-      )
-    );
-    showToast(`Listing marked as ${status}.`);
+  const updateResourceStatus = async (id: string, status: ResourceStatus) => {
+    if (!requirePsgUser()) return;
+    try {
+      const res = await apiFetch(`/api/resources/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Failed to update listing status.', 'error');
+        return;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast(`Listing marked as ${status}.`);
+    } catch {
+      showToast('Failed to update listing status.', 'error');
+    }
   };
 
-  const deleteResource = (id: string) => {
-    const target = resources.find((r) => r.id === id);
-    const isOwner = target && user && target.sellerId === user.id;
-    if (!isOwner && !requireMainCreator()) return;
-    setResources((prev) => prev.filter((r) => r.id !== id));
-    showToast('Listing removed.');
+  const deleteResource = async (id: string) => {
+    if (!requirePsgUser()) return;
+    try {
+      const res = await apiFetch(`/api/resources/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Failed to remove listing.', 'error');
+        return;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Listing removed.');
+    } catch {
+      showToast('Failed to remove listing.', 'error');
+    }
   };
 
-  const createTransaction = (
+  // --- Donate / Borrow / Exchange Requests ---
+  const createTransaction = async (
     resource: ResourceItem,
-    type: 'Purchase' | 'Rent' | 'Donate' | 'Borrow' | 'Exchange',
+    type: 'Donate' | 'Borrow' | 'Exchange',
     extra?: {
       note?: string;
       counterOffer?: string;
       returnDate?: string;
-      rentDuration?: string;
-      totalAmount?: number;
       buyerPhone?: string;
       buyerWhatsapp?: string;
-      paymentMethod?: PaymentMethod;
-      paymentReference?: string;
     }
-  ) => {
-    if (!requirePsgUser() || !user) return;
-    if (resource.status === 'Sold') {
-      showToast('This product is already Sold.', 'error');
-      return;
-    }
+  ): Promise<boolean> => {
+    if (!requirePsgUser() || !user) return false;
     const buyerPhone = (extra?.buyerPhone ?? user.phone ?? '').trim();
     const buyerWhatsapp = (extra?.buyerWhatsapp ?? user.whatsapp ?? buyerPhone).trim();
     if (!buyerPhone || !buyerWhatsapp) {
       showToast('Please provide your Phone Number and WhatsApp Number so the seller can contact you.', 'error');
-      return;
-    }
-    if (buyerPhone !== user.phone || buyerWhatsapp !== user.whatsapp) {
-      setUser((u) => (u ? { ...u, phone: buyerPhone, whatsapp: buyerWhatsapp } : u));
+      return false;
     }
 
-    const amount = extra?.totalAmount ?? (type === 'Purchase' ? resource.price : 0);
-    const paymentMethod = extra?.paymentMethod;
-    const isMutualOrCash =
-      paymentMethod === 'Cash on Campus Handover' || paymentMethod === 'Mutual Deal (Settle with Owner)';
-    const paymentReference =
-      extra?.paymentReference ||
-      (amount > 0 && paymentMethod && !isMutualOrCash
-        ? `TXN-${Date.now().toString().slice(-6)}`
-        : undefined);
-
-    const tx: CampusTransaction = {
-      id: `tx-${Date.now()}`,
-      type,
-      resourceId: resource.id,
-      resourceName: resource.name,
-      fromDept: resource.department,
-      toDept: user.department,
-      counterpartName: resource.sellerName,
-      buyerId: user.id,
-      buyerName: user.name,
-      buyerEmail: user.email,
-      buyerPhone,
-      buyerWhatsapp,
-      sellerId: resource.sellerId,
-      sellerName: resource.sellerName,
-      sellerEmail: resource.sellerEmail,
-      sellerPhone: resource.sellerPhone,
-      sellerWhatsapp: resource.sellerWhatsapp,
-      paymentMethod,
-      paymentReference,
-      status:
-        type === 'Purchase'
-          ? paymentMethod && !isMutualOrCash
-            ? `Sold · Paid via ${paymentMethod}`
-            : 'Sold · Purchase Confirmed'
-          : type === 'Borrow'
-          ? 'Borrow Requested'
-          : type === 'Rent'
-          ? `Rental Mutual Deal (${extra?.rentDuration || '1 Week'})${paymentMethod ? ` · ${paymentMethod}` : ''}`
-          : `${type} Request Sent`,
-      borrowStatus: type === 'Borrow' || type === 'Rent' ? 'Requested' : undefined,
-      rentDuration: extra?.rentDuration,
-      returnDate: extra?.returnDate || (type === 'Borrow' || type === 'Rent' ? '2026-12-12' : undefined),
-      handoverPhoto: resource.images?.[0],
-      counterOffer: extra?.counterOffer,
-      note: extra?.note,
-      date: new Date().toISOString().slice(0, 10),
-      amount,
-    };
-    setTransactions((prev) => [tx, ...prev]);
-
-    if (type === 'Purchase') {
-      setResources((prev) =>
-        prev.map((r) => {
-          if (r.id !== resource.id) return r;
-          const nextQty = Math.max(0, r.quantity - 1);
-          return {
-            ...r,
-            quantity: nextQty,
-            status: nextQty === 0 ? 'Sold' : r.status,
-          };
-        })
-      );
+    try {
+      const res = await apiFetch('/api/transactions/request', {
+        method: 'POST',
+        body: JSON.stringify({
+          resourceId: resource.id,
+          type,
+          note: extra?.note,
+          counterOffer: extra?.counterOffer,
+          returnDate: extra?.returnDate,
+          buyerPhone,
+          buyerWhatsapp,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || `Unable to submit ${type} request.`, 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      setUser((u) => (u ? { ...u, greenPoints: u.greenPoints + 25, phone: buyerPhone, whatsapp: buyerWhatsapp } : u));
+      showToast(`${type} request confirmed (+25 Green Points).`);
+      return true;
+    } catch {
+      showToast(`Network error creating ${type} request.`, 'error');
+      return false;
     }
-
-    setUser((u) => (u ? { ...u, greenPoints: u.greenPoints + 25 } : u));
-    setNotifications((prev) => [
-      {
-        id: `not-${Date.now()}`,
-        text:
-          type === 'Purchase'
-            ? `"${resource.name}" marked Sold${paymentMethod ? ` (${paymentMethod})` : ''}! Contact details shared.`
-            : `${type} request sent for "${resource.name}" (+25 Green Points).`,
-        unread: true,
-        time: 'Just now',
-      },
-      ...prev,
-    ]);
-    showToast(
-      type === 'Purchase'
-        ? `"${resource.name}" purchased${paymentMethod ? ` via ${paymentMethod}` : ''} & marked Sold!`
-        : `${type} confirmed${paymentMethod ? ` via ${paymentMethod}` : ''} (+25 Green Points).`
-    );
   };
 
-  const updateTransactionStatus = (txId: string, status: string, borrowStatus?: BorrowLifecycleStatus) => {
-    setTransactions((prev) =>
-      prev.map((t) => (t.id === txId ? { ...t, status, borrowStatus: borrowStatus ?? t.borrowStatus } : t))
-    );
-    showToast(`Updated status to: ${status}`);
+  const updateTransactionStatus = async (txId: string, status: string, borrowStatus?: BorrowLifecycleStatus) => {
+    if (!requirePsgUser()) return;
+    try {
+      const res = await apiFetch(`/api/transactions/${encodeURIComponent(txId)}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, borrowStatus }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not update transaction status.', 'error');
+        return;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast(`Updated status to: ${status}`);
+    } catch {
+      showToast('Could not update transaction status.', 'error');
+    }
   };
 
-  const updateTransactionReturnCheck = (
+  const updateTransactionReturnCheck = async (
     txId: string,
     updates: {
       handoverPhoto?: string;
@@ -1043,96 +864,239 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       aiReturnCheck?: AiReturnCheckResult;
     }
   ) => {
-    setTransactions((prev) =>
-      prev.map((t) =>
-        t.id === txId
-          ? {
-              ...t,
-              ...(updates.handoverPhoto !== undefined ? { handoverPhoto: updates.handoverPhoto } : {}),
-              ...(updates.returnPhoto !== undefined ? { returnPhoto: updates.returnPhoto } : {}),
-              ...(updates.aiReturnCheck !== undefined ? { aiReturnCheck: updates.aiReturnCheck } : {}),
-            }
-          : t
-      )
-    );
+    if (!requirePsgUser()) return;
+    try {
+      const res = await apiFetch(`/api/transactions/${encodeURIComponent(txId)}/return-check`, {
+        method: 'PATCH',
+        body: JSON.stringify(updates),
+      });
+      const data = await res.json();
+      if (res.ok && data?.state) {
+        applyServerState(data.state);
+      }
+    } catch {
+      showToast('Could not save return check photo.', 'error');
+    }
   };
 
-  const chargeDamageFine = (txId: string, fineAmount: number, damageNote: string) => {
-    if (!requirePsgUser() || !user) return;
-    const cleanFine = Math.max(1, Number(fineAmount) || 0);
-    const note = damageNote.trim() || 'Resource returned with damages to the owner.';
-    let targetName = 'Rented Resource';
-    setTransactions((prev) =>
-      prev.map((t) => {
-        if (t.id !== txId) return t;
-        targetName = t.resourceName;
+  const chargeDamageFine = async (txId: string, fineAmount: number, damageNote: string): Promise<boolean> => {
+    if (!requirePsgUser()) return false;
+    try {
+      const res = await apiFetch(`/api/transactions/${encodeURIComponent(txId)}/damage-fine`, {
+        method: 'POST',
+        body: JSON.stringify({ fineAmount, damageNote }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not charge damage fine.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast(`Damage fine of ₹${Math.round(fineAmount)} charged — buyer must settle with the owner.`);
+      return true;
+    } catch {
+      showToast('Network error charging damage fine.', 'error');
+      return false;
+    }
+  };
+
+  // --- Payment Orders & Gateway Verification ---
+  const createPaymentOrder = async (payload: CreatePaymentOrderPayload): Promise<CreatePaymentOrderResult> => {
+    if (!requirePsgUser()) {
+      return { ok: false, error: 'Please sign in with @psgitech.ac.in to initiate payment.' };
+    }
+    try {
+      const res = await apiFetch('/api/payments/create-order', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (data?.state) applyServerState(data.state);
+      if (!res.ok || !data?.ok) {
         return {
-          ...t,
-          borrowStatus: 'Returned',
-          damageReported: true,
-          damageNote: note,
-          damageFineAmount: cleanFine,
-          damageFineStatus: 'Fine Charged',
-          status: `Returned with Damage · Fine ₹${cleanFine} Due to Owner`,
+          ok: false,
+          missingGatewayConfig: Boolean(data?.missingGatewayConfig),
+          missingVars: Array.isArray(data?.missingVars) ? data.missingVars : undefined,
+          error: data?.error || 'Unable to initiate payment order.',
         };
-      })
-    );
-    setNotifications((prev) => [
-      {
-        id: `not-${Date.now()}`,
-        text: `Damage fine of ₹${cleanFine} charged on "${targetName}" — buyer must pay the damage fine to the owner.`,
-        unread: true,
-        time: 'Just now',
-      },
-      ...prev,
-    ]);
-    showToast(`Damage fine of ₹${cleanFine} charged — buyer must pay the owner.`);
+      }
+      if (data.order?.status === 'Campus Handover') {
+        showToast(`${payload.actionType} confirmed via ${payload.paymentMethod}!`);
+      }
+      return data as CreatePaymentOrderResult;
+    } catch {
+      return { ok: false, error: 'Could not reach payment server. Please check connection and retry.' };
+    }
   };
 
-  const payDamageFine = (txId: string, paymentMethod: PaymentMethod) => {
+  const verifyRazorpayPayment = async (payload: {
+    orderId: string;
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+  }) => {
+    try {
+      const res = await apiFetch('/api/payments/verify', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (data?.state) applyServerState(data.state);
+      if (!res.ok || !data?.ok) {
+        return { ok: false, error: data?.error || 'Payment verification failed.' };
+      }
+      showToast('Payment verified & confirmed!');
+      return { ok: true, order: data.order, transaction: data.transaction };
+    } catch {
+      return { ok: false, error: 'Network error verifying payment.' };
+    }
+  };
+
+  const cancelPaymentOrder = async (orderId: string) => {
+    try {
+      await apiFetch(`/api/payments/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' });
+      await refreshState();
+    } catch {
+      // Ignore
+    }
+  };
+
+  const failPaymentOrder = async (orderId: string, reason: string) => {
+    try {
+      await apiFetch(`/api/payments/orders/${encodeURIComponent(orderId)}/fail`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      });
+      await refreshState();
+    } catch {
+      // Ignore
+    }
+  };
+
+  const pollPaymentOrderStatus = async (orderId: string) => {
+    try {
+      const res = await apiFetch(`/api/payments/orders/${encodeURIComponent(orderId)}/status`);
+      const data = await res.json();
+      if (data?.state) applyServerState(data.state);
+      return { ok: Boolean(res.ok && data?.ok), order: data?.order as PaymentOrder | undefined };
+    } catch {
+      return { ok: false };
+    }
+  };
+
+  const openQuickCheckout = (
+    item: ResourceItem,
+    options?: {
+      negotiationId?: string;
+      amountInr?: number;
+      rentWeeks?: number;
+      rentReturnDate?: string;
+      rentMutualNote?: string;
+      paymentMethod?: PaymentMethod;
+      buyerPhone?: string;
+      buyerWhatsapp?: string;
+    }
+  ) => {
     if (!requirePsgUser() || !user) return;
-    const ref =
-      paymentMethod === 'Cash on Campus Handover' || paymentMethod === 'Mutual Deal (Settle with Owner)'
-        ? paymentMethod
-        : `FINE-${Date.now().toString().slice(-6)}`;
-    let paidAmount = 0;
-    let targetName = 'Rented Resource';
-    setTransactions((prev) =>
-      prev.map((t) => {
-        if (t.id !== txId) return t;
-        paidAmount = t.damageFineAmount || 0;
-        targetName = t.resourceName;
-        return {
-          ...t,
-          damageFineStatus: 'Paid by Buyer',
-          damageFinePaymentMethod: paymentMethod,
-          damageFinePaymentRef: ref,
-          status: `Damage Fine Paid (₹${paidAmount} via ${paymentMethod})`,
-        };
-      })
-    );
-    setNotifications((prev) => [
-      {
-        id: `not-${Date.now()}`,
-        text: `Damage fine ₹${paidAmount} paid to seller via ${paymentMethod} for "${targetName}".`,
-        unread: true,
-        time: 'Just now',
-      },
-      ...prev,
-    ]);
-    showToast(`Damage fine of ₹${paidAmount} paid to seller via ${paymentMethod}!`);
+    if (
+      item.sellerId === user.id ||
+      (item.sellerEmail && item.sellerEmail.toLowerCase() === user.email.toLowerCase())
+    ) {
+      showToast('This is your own listing.', 'error');
+      return;
+    }
+    if (item.status === 'Sold' || item.quantity <= 0) {
+      showToast('This resource is already Sold Out.', 'error');
+      return;
+    }
+
+    const acceptedNeg = options?.negotiationId
+      ? negotiations.find((n) => n.id === options.negotiationId)
+      : negotiations.find(
+          (n) =>
+            n.resourceId === item.id &&
+            n.status === 'Accepted' &&
+            Boolean(n.agreedPrice) &&
+            !n.purchasedTxId &&
+            (n.buyerId === user.id || n.buyerEmail?.toLowerCase() === user.email.toLowerCase())
+        );
+
+    const rentWeeks = options?.rentWeeks || 1;
+    const listedTotal = item.action === 'Rent' ? item.price * rentWeeks : item.price;
+    const finalAmount =
+      options?.amountInr ??
+      (acceptedNeg?.agreedPrice
+        ? item.action === 'Rent'
+          ? acceptedNeg.agreedPrice * rentWeeks
+          : acceptedNeg.agreedPrice
+        : listedTotal);
+
+    setQuickCheckoutRequest({
+      actionType: item.action === 'Rent' ? 'Rent' : 'Purchase',
+      resourceId: item.id,
+      resourceName: item.name,
+      sellerName: item.sellerName,
+      sellerDepartment: item.department,
+      sellerRouteVerified: item.sellerRouteVerified,
+      sellerPayoutConfigured: item.sellerPayoutConfigured,
+      listedPriceInr: listedTotal,
+      amountInr: finalAmount,
+      paymentMethod: options?.paymentMethod || 'Google Pay (GPay)',
+      negotiationId: acceptedNeg?.id || options?.negotiationId,
+      rentWeeks: item.action === 'Rent' ? rentWeeks : undefined,
+      rentReturnDate: options?.rentReturnDate,
+      rentMutualNote: options?.rentMutualNote,
+      buyerPhone: options?.buyerPhone ?? user.phone ?? '',
+      buyerWhatsapp: options?.buyerWhatsapp ?? user.whatsapp ?? user.phone ?? '',
+    });
   };
 
-  const submitNegotiation = (
+  const closeQuickCheckout = () => setQuickCheckoutRequest(null);
+
+  const saveSellerPayoutAccount = async (
+    input: SellerPayoutInput
+  ): Promise<{ ok: boolean; error?: string; payoutAccount?: SellerPayoutAccount }> => {
+    if (!requirePsgUser()) {
+      return { ok: false, error: 'Please sign in first.' };
+    }
+    try {
+      const res = await apiFetch('/api/seller/payout-account', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        const msg = data?.error || 'Could not save payout account.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      if (data.updatedUser) setUser(data.updatedUser);
+      if (data.state) applyServerState(data.state);
+      showToast(
+        data.payoutAccount?.routeVerified
+          ? 'Seller payout account verified for Razorpay Route!'
+          : 'Seller payout bank details saved (masked). Check Route KYC status below.'
+      );
+      return { ok: true, payoutAccount: data.payoutAccount };
+    } catch {
+      const msg = 'Network error saving seller payout account.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+  };
+
+  // --- Buyer-Seller Negotiations ---
+  const submitNegotiation = async (
     resource: ResourceItem,
     offeredPrice: number,
     message: string,
     buyerPhoneInput?: string,
     buyerWhatsappInput?: string
-  ): boolean => {
+  ): Promise<boolean> => {
     if (!requirePsgUser() || !user) return false;
-    if (offeredPrice <= 0) {
-      showToast('Please enter a valid negotiation price in ₹.', 'error');
+    const priceNum = Number(offeredPrice);
+    if (!Number.isFinite(priceNum) || priceNum <= 0) {
+      showToast('Please enter a valid positive negotiation price in ₹.', 'error');
       return false;
     }
     const buyerPhone = (buyerPhoneInput ?? user.phone ?? '').trim();
@@ -1141,162 +1105,236 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       showToast('Please enter your Phone & WhatsApp number so the seller can contact you back.', 'error');
       return false;
     }
-    if (buyerPhone !== user.phone || buyerWhatsapp !== user.whatsapp) {
-      setUser((u) => (u ? { ...u, phone: buyerPhone, whatsapp: buyerWhatsapp } : u));
-    }
 
-    const neg: NegotiationOffer = {
-      id: `neg-${Date.now()}`,
-      resourceId: resource.id,
-      resourceName: resource.name,
-      listedPrice: resource.price,
-      offeredPrice,
-      buyerName: user.name,
-      buyerEmail: user.email,
-      buyerPhone,
-      buyerWhatsapp,
-      buyerDept: user.department,
-      sellerName: resource.sellerName,
-      sellerEmail: resource.sellerEmail,
-      sellerPhone: resource.sellerPhone,
-      sellerWhatsapp: resource.sellerWhatsapp,
-      sellerDept: resource.department,
-      message: message.trim() || `Interested at ₹${offeredPrice}. Can we connect on WhatsApp or PSG iTech campus?`,
-      status: 'Pending',
-      date: new Date().toISOString().slice(0, 10),
-    };
-    setNegotiations((prev) => [neg, ...prev]);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `msg-${Date.now()}`,
-        withName: `${resource.sellerName} (${resource.department})`,
-        text: `[Negotiation Offer: ₹${offeredPrice} for "${resource.name}" · Ph: ${buyerPhone} / WA: ${buyerWhatsapp}] ${neg.message}`,
-        sender: 'me',
-        time: 'Now',
-      },
-    ]);
-    setNotifications((prev) => [
-      {
-        id: `not-${Date.now()}`,
-        text: `Negotiation offer of ₹${offeredPrice} sent to ${resource.sellerName} (${resource.department}).`,
-        unread: true,
-        time: 'Just now',
-      },
-      ...prev,
-    ]);
-    showToast(`Negotiation offer of ₹${offeredPrice} sent to ${resource.sellerName}!`);
-    return true;
+    try {
+      const res = await apiFetch('/api/negotiations', {
+        method: 'POST',
+        body: JSON.stringify({
+          resourceId: resource.id,
+          offeredPrice: priceNum,
+          message,
+          buyerPhone,
+          buyerWhatsapp,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not submit negotiation offer.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast(`Negotiation offer of ₹${Math.round(priceNum)} sent to ${resource.sellerName}!`);
+      return true;
+    } catch {
+      showToast('Network error submitting negotiation.', 'error');
+      return false;
+    }
   };
 
-  const respondNegotiation = (
+  const respondNegotiation = async (
     negId: string,
     status: NegotiationOffer['status'],
-    counterPrice?: number
-  ) => {
-    setNegotiations((prev) =>
-      prev.map((n) => (n.id === negId ? { ...n, status, counterPrice: counterPrice ?? n.counterPrice } : n))
-    );
-    showToast(
-      status === 'Countered' && counterPrice
-        ? `Counteroffer of ₹${counterPrice} sent.`
-        : `Negotiation marked ${status}.`
-    );
+    counterPrice?: number,
+    message?: string
+  ): Promise<boolean> => {
+    if (!requirePsgUser()) return false;
+    try {
+      const res = await apiFetch(`/api/negotiations/${encodeURIComponent(negId)}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({ status, counterPrice, message }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not respond to negotiation.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast(
+        status === 'Countered' && counterPrice
+          ? `Counter-offer of ₹${Math.round(counterPrice)} sent.`
+          : `Negotiation marked ${status}.`
+      );
+      return true;
+    } catch {
+      showToast('Network error updating negotiation.', 'error');
+      return false;
+    }
   };
 
-  const addReview = (resourceId: string, rating: number, text: string) => {
+  // --- Mediation Hub ---
+  const initiateMediation = async (transactionId: string): Promise<MediationCase | null> => {
+    if (!requirePsgUser()) return null;
+    try {
+      const res = await apiFetch('/api/mediations/initiate', {
+        method: 'POST',
+        body: JSON.stringify({ transactionId }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Unable to open Mediation Hub.', 'error');
+        return null;
+      }
+      if (data.state) applyServerState(data.state);
+      return data.mediationCase as MediationCase;
+    } catch {
+      showToast('Network error opening Mediation Hub.', 'error');
+      return null;
+    }
+  };
+
+  const sendMediationMessage = async (
+    caseId: string,
+    text: string,
+    suggestedFineAmount?: number
+  ): Promise<boolean> => {
+    if (!requirePsgUser() || !text.trim()) return false;
+    try {
+      const res = await apiFetch(`/api/mediations/${encodeURIComponent(caseId)}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ text, suggestedFineAmount }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not send mediation message.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      return true;
+    } catch {
+      showToast('Network error sending mediation message.', 'error');
+      return false;
+    }
+  };
+
+  const acceptMediationFine = async (caseId: string, amount?: number): Promise<boolean> => {
+    if (!requirePsgUser()) return false;
+    try {
+      const res = await apiFetch(`/api/mediations/${encodeURIComponent(caseId)}/accept-fine`, {
+        method: 'POST',
+        body: JSON.stringify({ amount }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not finalize mutual settlement.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Mutual settlement agreed in Mediation Hub!');
+      return true;
+    } catch {
+      showToast('Network error finalizing settlement.', 'error');
+      return false;
+    }
+  };
+
+  // --- Reviews, Requests, Community, Messages, Admin ---
+  const addReview = async (resourceId: string, rating: number, text: string) => {
     if (!requirePsgUser() || !text.trim()) return;
-    setResources((prev) =>
-      prev.map((r) => {
-        if (r.id !== resourceId) return r;
-        const nextReviews = [
-          ...(r.reviews || []),
-          {
-            id: `rev-${Date.now()}`,
-            author: user?.name || 'PSG iTech Student',
-            department: user?.department || 'CSE',
-            rating,
-            text,
-            date: new Date().toISOString().slice(0, 10),
-          },
-        ];
-        const avg = Number(
-          (nextReviews.reduce((sum, item) => sum + item.rating, 0) / nextReviews.length).toFixed(1)
-        );
-        return {
-          ...r,
-          sellerRating: avg,
-          reviews: nextReviews,
-        };
-      })
-    );
-    showToast('Rating & review added!');
+    try {
+      const res = await apiFetch(`/api/resources/${encodeURIComponent(resourceId)}/reviews`, {
+        method: 'POST',
+        body: JSON.stringify({ rating, text }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.state) {
+        applyServerState(data.state);
+        showToast('Rating & review added!');
+      }
+    } catch {
+      showToast('Could not submit review.', 'error');
+    }
   };
 
-  const addRequest = (reqForm: Omit<ResourceRequest, 'id' | 'requesterName' | 'createdAt' | 'responses'>) => {
+  const addRequest = async (reqForm: Omit<ResourceRequest, 'id' | 'requesterName' | 'createdAt' | 'responses'>) => {
     if (!requirePsgUser()) return;
-    const newReq: ResourceRequest = {
-      ...reqForm,
-      id: `req-${Date.now()}`,
-      budget: Number(reqForm.budget) || 0,
-      requesterName: user?.name || 'PSG iTech Student',
-      createdAt: new Date().toISOString().slice(0, 10),
-      responses: 0,
-    };
-    setRequests((prev) => [newReq, ...prev]);
-    showToast('Requirement posted on Need It? Board.');
+    try {
+      const res = await apiFetch('/api/requests', {
+        method: 'POST',
+        body: JSON.stringify(reqForm),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not post request.', 'error');
+        return;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Requirement posted on Need It? Board.');
+    } catch {
+      showToast('Could not post request.', 'error');
+    }
   };
 
-  const respondToRequest = (reqId: string) => {
+  const respondToRequest = async (reqId: string) => {
     if (!requirePsgUser()) return;
-    setRequests((prev) => prev.map((r) => (r.id === reqId ? { ...r, responses: r.responses + 1 } : r)));
-    showToast('Response sent to PSG iTech requester.');
+    try {
+      const res = await apiFetch(`/api/requests/${encodeURIComponent(reqId)}/respond`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data?.state) {
+        applyServerState(data.state);
+        showToast('Response sent to PSG iTech requester.');
+      }
+    } catch {
+      // Ignore
+    }
   };
 
-  const addPost = (postForm: { title: string; body: string; channel: string; type: string }) => {
+  const addPost = async (postForm: { title: string; body: string; channel: string; type: string }) => {
     if (!requirePsgUser()) return;
-    const newPost: CommunityPost = {
-      id: `post-${Date.now()}`,
-      author: user?.name || 'PSG iTech Student',
-      department: user?.department || 'CSE',
-      ...postForm,
-      likes: 1,
-      comments: [],
-      createdAt: 'Just now',
-    };
-    setPosts((prev) => [newPost, ...prev]);
-    showToast('Published to PSG iTech Community.');
+    try {
+      const res = await apiFetch('/api/posts', {
+        method: 'POST',
+        body: JSON.stringify(postForm),
+      });
+      const data = await res.json();
+      if (res.ok && data?.state) {
+        applyServerState(data.state);
+        showToast('Published to PSG iTech Community.');
+      }
+    } catch {
+      showToast('Could not publish post.', 'error');
+    }
   };
 
-  const likePost = (postId: string) => {
-    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, likes: p.likes + 1 } : p)));
+  const likePost = async (postId: string) => {
+    if (!requirePsgUser()) return;
+    try {
+      const res = await apiFetch(`/api/posts/${encodeURIComponent(postId)}/like`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data?.state) applyServerState(data.state);
+    } catch {
+      // Ignore
+    }
   };
 
-  const addComment = (postId: string, text: string) => {
+  const addComment = async (postId: string, text: string) => {
     if (!requirePsgUser() || !text.trim()) return;
-    setPosts((prev) =>
-      prev.map((p) =>
-        p.id === postId
-          ? {
-              ...p,
-              comments: [
-                ...p.comments,
-                {
-                  id: `c-${Date.now()}`,
-                  author: `${user?.name || 'Student'} (${user?.department || 'CSE'})`,
-                  text,
-                },
-              ],
-            }
-          : p
-      )
-    );
+    try {
+      const res = await apiFetch(`/api/posts/${encodeURIComponent(postId)}/comment`, {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.state) applyServerState(data.state);
+    } catch {
+      // Ignore
+    }
   };
 
-  const sendMessage = (withName: string, text: string) => {
+  const sendMessage = async (withName: string, text: string) => {
     if (!requirePsgUser() || !text.trim()) return;
-    setMessages((prev) => [...prev, { id: `msg-${Date.now()}`, withName, text, sender: 'me', time: 'Now' }]);
-    showToast(`Message sent to ${withName}`);
+    try {
+      const res = await apiFetch('/api/messages', {
+        method: 'POST',
+        body: JSON.stringify({ withName, text }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.state) {
+        applyServerState(data.state);
+        showToast(`Message sent to ${withName}`);
+      }
+    } catch {
+      showToast('Could not send message.', 'error');
+    }
   };
 
   const blockUser = (name: string) => {
@@ -1304,68 +1342,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     showToast(`Muted / blocked ${name} locally.`);
   };
 
-  const addReport = (target: string, reason: string) => {
-    setReports((prev) => [{ id: `rep-${Date.now()}`, target, reason, status: 'Open' }, ...prev]);
-    showToast(`Report logged for Main Creator (${MAIN_CREATOR.name}) review.`);
+  const addReport = async (target: string, reason: string) => {
+    if (!requirePsgUser()) return;
+    try {
+      const res = await apiFetch('/api/reports', {
+        method: 'POST',
+        body: JSON.stringify({ target, reason }),
+      });
+      if (res.ok) {
+        showToast(`Report logged for Main Creator (${MAIN_CREATOR.name}) review.`);
+      }
+    } catch {
+      showToast('Could not log report.', 'error');
+    }
   };
 
-  const resolveReport = (id: string) => {
+  const resolveReport = async (id: string) => {
     if (!requireMainCreator()) return;
-    setReports((prev) => prev.map((r) => (r.id === id ? { ...r, status: 'Resolved' } : r)));
-    showToast('Report marked resolved.');
+    try {
+      const res = await apiFetch(`/api/reports/${encodeURIComponent(id)}/resolve`, { method: 'POST' });
+      if (res.ok) showToast('Report marked resolved.');
+    } catch {
+      showToast('Could not resolve report.', 'error');
+    }
   };
 
-  const addCategory = (name: string) => {
+  const addCategory = async (name: string) => {
     if (!requireMainCreator()) return;
     const trimmed = name.trim();
-    if (!trimmed || categories.includes(trimmed)) return;
-    setCategories((prev) => [...prev, trimmed]);
-    showToast(`Added category "${trimmed}".`);
-  };
-
-  const toggleVerifyAccount = (email: string) => {
-    if (!requireMainCreator()) return;
-    const cleanEmail = email.trim().toLowerCase();
-    const targetAcc = registeredAccounts.find((acc) => acc.email.toLowerCase() === cleanEmail);
-    const nextVerified = targetAcc ? !targetAcc.verified : true;
-    setRegisteredAccounts((prev) =>
-      prev.map((acc) => (acc.email.toLowerCase() === cleanEmail ? { ...acc, verified: nextVerified } : acc))
-    );
-    if (user?.email) {
-      fetch('/api/auth/update-account', {
+    if (!trimmed) return;
+    try {
+      const res = await apiFetch('/api/categories', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          actorEmail: user.email,
-          targetEmail: cleanEmail,
-          updates: { verified: nextVerified },
-        }),
-      }).catch(() => {});
+        body: JSON.stringify({ name: trimmed }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.state) {
+        applyServerState(data.state);
+        showToast(`Added category "${trimmed}".`);
+      }
+    } catch {
+      showToast('Could not add category.', 'error');
     }
-    showToast(`Updated verification status for ${email}.`);
   };
 
-  const updateAccountDetails = (
+  const updateAccountDetails = async (
     targetEmail: string,
-    updates: Partial<
-      Pick<
-        RegisteredAccount,
-        | 'name'
-        | 'regNo'
-        | 'department'
-        | 'academicYear'
-        | 'semester'
-        | 'phone'
-        | 'whatsapp'
-        | 'greenPoints'
-        | 'verified'
-        | 'password'
-        | 'bio'
-      >
-    >
-  ): boolean => {
+    updates: Partial<{
+      name: string;
+      regNo: string;
+      department: DepartmentCode;
+      academicYear: AcademicYear;
+      semester: string;
+      phone: string;
+      whatsapp: string;
+      greenPoints: number;
+      verified: boolean;
+      password: string;
+      bio: string;
+    }>
+  ): Promise<boolean> => {
+    if (!requirePsgUser() || !user) return false;
     const cleanEmail = targetEmail.trim().toLowerCase();
-    const isSelf = Boolean(user && user.email.toLowerCase() === cleanEmail);
+    const isSelf = user.email.toLowerCase() === cleanEmail;
     if (!isMainCreator && !isSelf) {
       showToast(`Only Main Creator (${MAIN_CREATOR.name}) can modify other accounts.`, 'error');
       return false;
@@ -1375,71 +1414,53 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return false;
     }
 
-    const sanitizedUpdates: Partial<RegisteredAccount> = {
-      ...(updates.name !== undefined ? { name: updates.name.trim() || 'PSG iTech Member' } : {}),
-      ...(updates.regNo !== undefined ? { regNo: updates.regNo.trim().toUpperCase() } : {}),
-      ...(updates.department !== undefined ? { department: updates.department } : {}),
-      ...(updates.academicYear !== undefined ? { academicYear: updates.academicYear } : {}),
-      ...(updates.semester !== undefined ? { semester: updates.semester } : {}),
-      ...(updates.phone !== undefined ? { phone: updates.phone.trim() } : {}),
-      ...(updates.whatsapp !== undefined ? { whatsapp: updates.whatsapp.trim() } : {}),
-      ...(updates.bio !== undefined ? { bio: updates.bio.trim() } : {}),
-      ...(isMainCreator && updates.greenPoints !== undefined
-        ? { greenPoints: Math.max(0, Number(updates.greenPoints) || 0) }
-        : {}),
-      ...(isMainCreator && updates.verified !== undefined ? { verified: updates.verified } : {}),
-      ...(updates.password && updates.password.trim().length >= 6 ? { password: updates.password.trim() } : {}),
-    };
-
-    setRegisteredAccounts((prev) =>
-      prev.map((acc) => (acc.email.toLowerCase() === cleanEmail ? { ...acc, ...sanitizedUpdates } : acc))
-    );
-
-    if (isSelf) {
-      const { password: _pw, ...publicUpdates } = sanitizedUpdates;
-      setUser((prev) => (prev ? { ...prev, ...publicUpdates } : prev));
-    }
-
-    setVisitLogs((prev) =>
-      prev.map((v) =>
-        v.email.toLowerCase() === cleanEmail
-          ? {
-              ...v,
-              name: sanitizedUpdates.name ?? v.name,
-              department: sanitizedUpdates.department ?? v.department,
-              phone: sanitizedUpdates.phone ?? v.phone,
-              whatsapp: sanitizedUpdates.whatsapp ?? v.whatsapp,
-            }
-          : v
-      )
-    );
-
-    if (user?.email) {
-      fetch('/api/auth/update-account', {
+    try {
+      const res = await apiFetch('/api/auth/update-account', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          actorEmail: user.email,
-          targetEmail: cleanEmail,
-          updates: sanitizedUpdates,
-        }),
-      }).catch(() => {});
+        body: JSON.stringify({ targetEmail: cleanEmail, updates }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not update account details.', 'error');
+        return false;
+      }
+      if (data.updatedUser && isSelf) {
+        setUser(data.updatedUser);
+      }
+      if (data.state) applyServerState(data.state);
+      showToast(`Account details updated for ${cleanEmail}.`);
+      return true;
+    } catch {
+      showToast('Network error updating account.', 'error');
+      return false;
     }
-
-    showToast(`Account details updated for ${cleanEmail}.`);
-    return true;
   };
 
-  const updateAnnouncement = (text: string) => {
+  const updateAnnouncement = async (text: string) => {
     if (!requireMainCreator()) return;
-    setAnnouncement(text);
-    showToast('Top announcement updated by Main Creator.');
+    try {
+      const res = await apiFetch('/api/announcement', {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.state) {
+        applyServerState(data.state);
+        showToast('Top announcement updated by Main Creator.');
+      }
+    } catch {
+      showToast('Could not update announcement.', 'error');
+    }
   };
 
   const markNotificationsRead = () => {
     setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })));
+    if (user) {
+      void apiFetch('/api/notifications/read', { method: 'POST' }).catch(() => {});
+    }
   };
 
+  // --- Auth Flows (No insecure local fallbacks) ---
   const registerAccount = async (form: RegisterInput): Promise<{ ok: boolean; error?: string }> => {
     if (!isPsgCollegeEmail(form.email)) {
       return {
@@ -1453,15 +1474,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      const res = await fetch('/api/auth/register', {
+      const res = await apiFetch('/api/auth/register', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       });
       const data = await res.json();
       if (!res.ok || !data?.ok) {
         return { ok: false, error: data?.error || 'Could not register account.' };
       }
+      if (data.token) authTokenRef.current = data.token;
       if (data.state) applyServerState(data.state);
       const sessionUser: StudentUser = data.user;
       setUser(sessionUser);
@@ -1474,48 +1495,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
       return { ok: true };
     } catch {
-      if (registeredAccounts.some((acc) => acc.email.toLowerCase() === cleanEmail)) {
-        return {
-          ok: false,
-          error: 'This PSG iTech email is already registered. Please Sign In or use Forgot Password.',
-        };
-      }
-      const creator = getCreatorByEmail(cleanEmail);
-      const mainCreator = isMainCreatorEmail(cleanEmail);
-      const phone = form.phone.trim();
-      const whatsapp = form.whatsapp.trim() || phone;
-
-      const newAcc: RegisteredAccount = {
-        id: creator ? `creator-${cleanEmail.split('@')[0]}` : `stu-${Date.now()}`,
-        name: form.name.trim() || creator?.name || cleanEmail.split('@')[0],
-        email: cleanEmail,
-        regNo: form.regNo.trim().toUpperCase() || cleanEmail.split('@')[0].toUpperCase(),
-        password: form.password,
-        phone,
-        whatsapp,
-        department: form.department,
-        academicYear: form.academicYear,
-        semester: form.semester,
-        role: mainCreator ? 'admin' : 'student',
-        verified: true,
-        greenPoints: 100,
-        bio: creator
-          ? `${creator.role} of RE:SOURCE · ${COLLEGE_INFO.shortName}`
-          : `Verified ${COLLEGE_INFO.shortName} member.`,
-        createdAt: new Date().toISOString().slice(0, 10),
-      };
-
-      const { password: _pw, createdAt: _ca, ...sessionUser } = newAcc;
-      setRegisteredAccounts((prev) => [newAcc, ...prev]);
-      setUser(sessionUser);
-      recordVisitor(sessionUser);
-      setAuthModalOpen(false);
-      showToast(
-        mainCreator
-          ? `Welcome Main Creator ${sessionUser.name}! Account created and full access unlocked.`
-          : `Account created! Welcome to RE:SOURCE PSG iTech, ${sessionUser.name}.`
-      );
-      return { ok: true };
+      return { ok: false, error: 'Server unreachable. Please try again.' };
     }
   };
 
@@ -1532,15 +1512,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const cleanEmail = email.trim().toLowerCase();
 
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await apiFetch('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail, password }),
       });
       const data = await res.json();
       if (!res.ok || !data?.ok) {
         return { ok: false, error: data?.error || 'Sign in failed.' };
       }
+      if (data.token) authTokenRef.current = data.token;
       if (data.state) applyServerState(data.state);
       const sessionUser: StudentUser = data.user;
       setUser(sessionUser);
@@ -1548,26 +1528,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       showToast(`Signed in as ${sessionUser.name} (${sessionUser.email}).`);
       return { ok: true };
     } catch {
-      const account = registeredAccounts.find((acc) => acc.email.toLowerCase() === cleanEmail);
-      if (!account) {
-        return {
-          ok: false,
-          error: 'No account found with this PSG iTech email. Please click "Create Account / Set Password" first.',
-        };
-      }
-      if (account.password && account.password !== password) {
-        return {
-          ok: false,
-          error: 'Incorrect password. Please check your password or use "Forgot Password".',
-        };
-      }
-
-      const { password: _pw, createdAt: _ca, ...sessionUser } = account;
-      setUser(sessionUser);
-      recordVisitor(sessionUser);
-      setAuthModalOpen(false);
-      showToast(`Signed in as ${sessionUser.name} (${sessionUser.email}).`);
-      return { ok: true };
+      return { ok: false, error: 'Server unreachable. Please try again.' };
     }
   };
 
@@ -1581,11 +1542,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
     }
     const cleanEmail = email.trim().toLowerCase();
-
     try {
-      const res = await fetch('/api/auth/request-reset', {
+      const res = await apiFetch('/api/auth/request-reset', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail }),
       });
       const data = await res.json();
@@ -1595,21 +1554,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       showToast(`Verification code sent for ${cleanEmail}.`);
       return { ok: true, code: data.code };
     } catch {
-      const exists = registeredAccounts.some((acc) => acc.email.toLowerCase() === cleanEmail);
-      if (!exists) {
-        return {
-          ok: false,
-          error: 'No registered account found for this PSG iTech email. Create an account first.',
-        };
-      }
-      const code = String(Math.floor(100000 + Math.random() * 900000));
-      showToast(`Verification code sent for ${cleanEmail}.`);
-      return { ok: true, code };
+      return { ok: false, error: 'Unable to reach server for password reset.' };
     }
   };
 
   const resetPasswordWithCode = async (
     email: string,
+    code: string,
     newPassword: string
   ): Promise<{ ok: boolean; error?: string }> => {
     if (newPassword.length < 6) {
@@ -1617,27 +1568,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const cleanEmail = email.trim().toLowerCase();
     try {
-      const res = await fetch('/api/auth/reset-password', {
+      const res = await apiFetch('/api/auth/reset-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail, newPassword }),
+        body: JSON.stringify({ email: cleanEmail, code: code.trim(), newPassword }),
       });
       const data = await res.json();
       if (!res.ok || !data?.ok) {
         return { ok: false, error: data?.error || 'Could not reset password.' };
       }
+      showToast('Password updated successfully! You can now sign in with your new password.');
+      return { ok: true };
     } catch {
-      setRegisteredAccounts((prev) =>
-        prev.map((acc) => (acc.email.toLowerCase() === cleanEmail ? { ...acc, password: newPassword } : acc))
-      );
+      return { ok: false, error: 'Unable to reach server to update password.' };
     }
-    showToast('Password updated successfully! You can now sign in with your new password.');
-    return { ok: true };
   };
 
-  const logoutUser = () => {
-    saveSession(null);
-    setUser(null);
+  const logoutUser = async () => {
+    try {
+      const res = await apiFetch('/api/auth/logout', { method: 'POST' });
+      const data = await res.json();
+      if (data?.metrics) setPublicMetrics(data.metrics);
+    } catch {
+      // Ignore network error
+    }
+    clearAuthLocal();
     showToast('Signed out. Log in with a @psgitech.ac.in email to continue.');
   };
 
@@ -1645,10 +1599,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     <AppContext.Provider
       value={{
         user,
+        sessionChecked,
         setUser,
-        registeredAccounts,
+        apiFetch,
+        refreshState,
         isCreator,
         isMainCreator,
+        publicMetrics,
+        leaderboard,
         resources,
         requests,
         posts,
@@ -1657,11 +1615,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         recentlyViewed,
         transactions,
         negotiations,
-        visitLogs,
-        searchLogs,
+        paymentOrders,
+        mediationCases,
         messages,
         notifications,
-        reports,
         blockedUsers,
         announcement,
         updateAnnouncement,
@@ -1683,9 +1640,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         updateTransactionStatus,
         updateTransactionReturnCheck,
         chargeDamageFine,
-        payDamageFine,
+        createPaymentOrder,
+        verifyRazorpayPayment,
+        cancelPaymentOrder,
+        failPaymentOrder,
+        pollPaymentOrderStatus,
+        quickCheckoutRequest,
+        openQuickCheckout,
+        closeQuickCheckout,
+        saveSellerPayoutAccount,
         submitNegotiation,
         respondNegotiation,
+        initiateMediation,
+        sendMediationMessage,
+        acceptMediationFine,
         addReview,
         addRequest,
         respondToRequest,
@@ -1697,10 +1665,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         addReport,
         resolveReport,
         addCategory,
-        toggleVerifyAccount,
         updateAccountDetails,
         markNotificationsRead,
-        loggedInMembersCount,
+        loggedInMembersCount: publicMetrics.activeLoggedInUsers,
+        totalRegisteredUsers: publicMetrics.totalRegisteredUsers,
         registerAccount,
         loginWithPassword,
         requestPasswordReset,

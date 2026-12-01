@@ -39,6 +39,25 @@ export interface DepartmentInfo {
   announcement: string;
 }
 
+export type SellerPayoutStatus =
+  | 'not_connected'
+  | 'pending_kyc'
+  | 'under_review'
+  | 'needs_clarification'
+  | 'activated';
+
+export interface SellerPayoutAccount {
+  legalName: string;
+  bankAccountLast4: string;
+  ifscCode: string;
+  upiVpa?: string;
+  razorpayAccountId?: string;
+  status: SellerPayoutStatus;
+  routeVerified: boolean;
+  lastCheckedAt?: string;
+  statusNote?: string;
+}
+
 export interface StudentUser {
   id: string;
   name: string;
@@ -53,10 +72,12 @@ export interface StudentUser {
   verified: boolean;
   greenPoints: number;
   bio?: string;
+  payoutAccount?: SellerPayoutAccount;
 }
 
 export interface RegisteredAccount extends StudentUser {
-  password: string;
+  password?: string;
+  passwordHash?: string;
   phone: string;
   whatsapp: string;
   createdAt: string;
@@ -79,7 +100,7 @@ export interface ResourceItem {
   images: string[];
   videos?: string[];
   originalPrice: number;
-  price: number; // Selling price (for Sell) or weekly rent rate (for Rent)
+  price: number; // Selling price (for Sell) or weekly/monthly rent rate (for Rent)
   negotiable?: boolean;
   rentPeriodUnit?: 'week' | 'month';
   rentMaxDuration?: string;
@@ -103,11 +124,23 @@ export interface ResourceItem {
   sellerWhatsapp?: string;
   sellerRating: number;
   verified: boolean;
+  sellerRouteVerified?: boolean;
+  sellerPayoutConfigured?: boolean;
   status: ResourceStatus;
   views: number;
   createdAt: string;
   tags: string[];
   reviews?: ResourceReview[];
+}
+
+export interface NegotiationHistoryEntry {
+  id: string;
+  actorRole: 'buyer' | 'seller';
+  actorName: string;
+  action: 'Offer' | 'Counter' | 'Accepted' | 'Declined' | 'Purchased';
+  price?: number;
+  message?: string;
+  timestamp: string;
 }
 
 export interface NegotiationOffer {
@@ -116,11 +149,13 @@ export interface NegotiationOffer {
   resourceName: string;
   listedPrice: number;
   offeredPrice: number;
+  buyerId?: string;
   buyerName: string;
   buyerEmail?: string;
   buyerPhone?: string;
   buyerWhatsapp?: string;
   buyerDept: DepartmentCode;
+  sellerId?: string;
   sellerName: string;
   sellerEmail?: string;
   sellerPhone?: string;
@@ -129,6 +164,10 @@ export interface NegotiationOffer {
   message: string;
   status: 'Pending' | 'Accepted' | 'Countered' | 'Declined';
   counterPrice?: number;
+  agreedPrice?: number;
+  lastActorRole?: 'buyer' | 'seller';
+  purchasedTxId?: string;
+  history?: NegotiationHistoryEntry[];
   date: string;
 }
 
@@ -187,6 +226,65 @@ export interface CommunityPost {
   createdAt: string;
 }
 
+export type PaymentGatewayStatus =
+  | 'Created'
+  | 'Pending'
+  | 'Paid'
+  | 'Failed'
+  | 'Cancelled'
+  | 'Timed Out'
+  | 'Campus Handover';
+
+export type SettlementMode = 'razorpay_route_transfer' | 'marketplace_escrow' | 'campus_handover';
+
+export type SettlementStatus =
+  | 'Pending'
+  | 'Transfer Initiated'
+  | 'Settled to Seller'
+  | 'Awaiting Seller KYC'
+  | 'Campus Handover';
+
+export interface PaymentOrder {
+  id: string;
+  gateway: 'razorpay' | 'campus_handover';
+  gatewayOrderId?: string;
+  gatewayPaymentId?: string;
+  actionType: 'Purchase' | 'Rent' | 'Fine';
+  resourceId: string;
+  resourceName: string;
+  negotiationId?: string;
+  fineTxId?: string;
+  buyerId: string;
+  buyerEmail: string;
+  buyerName: string;
+  sellerId: string;
+  sellerEmail?: string;
+  sellerName: string;
+  listedPriceInr?: number;
+  amountInr: number;
+  amountPaise: number;
+  paymentMethod: PaymentMethod;
+  status: PaymentGatewayStatus;
+  settlementSellerId?: string;
+  settlementSellerName?: string;
+  settlementSellerEmail?: string;
+  settlementMode?: SettlementMode;
+  settlementStatus?: SettlementStatus;
+  settlementNote?: string;
+  razorpayAccountId?: string;
+  razorpayTransferId?: string;
+  failureReason?: string;
+  rentDuration?: string;
+  rentReturnDate?: string;
+  rentMutualNote?: string;
+  buyerPhone?: string;
+  buyerWhatsapp?: string;
+  createdAt: string;
+  expiresAt: number;
+  paidAt?: string;
+  transactionId?: string;
+}
+
 export interface CampusTransaction {
   id: string;
   type: 'Purchase' | 'Rent' | 'Donate' | 'Borrow' | 'Exchange';
@@ -207,6 +305,17 @@ export interface CampusTransaction {
   sellerWhatsapp?: string;
   paymentMethod?: PaymentMethod;
   paymentReference?: string;
+  paymentOrderId?: string;
+  paymentStatus?: PaymentGatewayStatus;
+  settlementSellerId?: string;
+  settlementSellerName?: string;
+  settlementSellerEmail?: string;
+  settlementMode?: SettlementMode;
+  settlementStatus?: SettlementStatus;
+  settlementNote?: string;
+  razorpayAccountId?: string;
+  razorpayTransferId?: string;
+  negotiationId?: string;
   status: string;
   borrowStatus?: BorrowLifecycleStatus;
   rentDuration?: string;
@@ -224,6 +333,38 @@ export interface CampusTransaction {
   note?: string;
   date: string;
   amount: number;
+}
+
+export interface MediationMessage {
+  id: string;
+  senderEmail: string;
+  senderName: string;
+  senderRole: 'buyer' | 'seller' | 'system';
+  text: string;
+  suggestedFineAmount?: number;
+  timestamp: string;
+}
+
+export interface MediationCase {
+  id: string;
+  transactionId: string;
+  resourceId: string;
+  resourceName: string;
+  resourceCategory: string;
+  initialValue: number;
+  buyerId?: string;
+  buyerEmail: string;
+  buyerName: string;
+  sellerId?: string;
+  sellerEmail: string;
+  sellerName: string;
+  status: 'Open' | 'Proposed' | 'Agreed' | 'Paid';
+  proposedFineAmount?: number;
+  proposedByEmail?: string;
+  agreedFineAmount?: number;
+  messages: MediationMessage[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface AiReturnCheckResult {
@@ -265,6 +406,45 @@ export interface VisitorLog {
   lastVisitedAt: string;
 }
 
+export interface ActiveSessionInfo {
+  sessionId: string;
+  userId: string;
+  email: string;
+  name: string;
+  department: DepartmentCode;
+  role: 'student' | 'admin';
+  loginAt: string;
+  lastActiveAt: number;
+  deviceLabel?: string;
+}
+
+export interface LoginEvent {
+  id: string;
+  email: string;
+  name: string;
+  department: DepartmentCode;
+  event: 'register' | 'login' | 'logout' | 'expired';
+  timestamp: string;
+  deviceLabel?: string;
+}
+
+export interface PublicMetrics {
+  totalRegisteredUsers: number;
+  activeLoggedInUsers: number;
+  totalActiveSessions: number;
+  totalListings: number;
+  totalOrders: number;
+}
+
+export interface LeaderboardEntry {
+  id: string;
+  name: string;
+  email: string;
+  department: DepartmentCode;
+  greenPoints: number;
+  verified: boolean;
+}
+
 export interface SearchLog {
   id: string;
   userName: string;
@@ -285,6 +465,7 @@ export interface DirectMessage {
 
 export interface AppNotification {
   id: string;
+  recipientEmail?: string;
   text: string;
   unread: boolean;
   time: string;
@@ -303,3 +484,32 @@ export interface CrossDeptMatch {
   resource: ResourceItem;
   summary: string;
 }
+
+export interface PaymentCheckoutRequest {
+  actionType: 'Purchase' | 'Rent' | 'Fine';
+  resourceId: string;
+  resourceName: string;
+  sellerName?: string;
+  sellerDepartment?: DepartmentCode;
+  sellerRouteVerified?: boolean;
+  sellerPayoutConfigured?: boolean;
+  listedPriceInr?: number;
+  amountInr: number;
+  paymentMethod: PaymentMethod;
+  negotiationId?: string;
+  fineTxId?: string;
+  rentWeeks?: number;
+  rentReturnDate?: string;
+  rentMutualNote?: string;
+  buyerPhone?: string;
+  buyerWhatsapp?: string;
+}
+
+export interface SellerPayoutInput {
+  legalName: string;
+  bankAccountNumber?: string;
+  ifscCode: string;
+  upiVpa?: string;
+  razorpayAccountId?: string;
+}
+

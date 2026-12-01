@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion } from 'motion/react';
-import { Heart, BadgeCheck, ArrowUpRight, Layers, Star, Video } from 'lucide-react';
+import { Heart, BadgeCheck, ArrowUpRight, Layers, Star, Video, Zap } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import type { ResourceItem } from '../types';
 
@@ -10,10 +10,29 @@ interface ResourceCardProps {
 }
 
 export default function ResourceCard({ item, onSelect }: ResourceCardProps) {
-  const { wishlist, toggleWishlist } = useApp();
+  const { user, wishlist, negotiations, toggleWishlist, openQuickCheckout } = useApp();
   const [imgError, setImgError] = useState(false);
   const isWishlisted = wishlist.includes(item.id);
   const isSold = item.status === 'Sold';
+  const isOwner = Boolean(
+    user &&
+      (item.sellerId === user.id ||
+        (item.sellerEmail && item.sellerEmail.toLowerCase() === user.email.toLowerCase()))
+  );
+
+  const acceptedNegotiation = user
+    ? negotiations.find(
+        (n) =>
+          n.resourceId === item.id &&
+          n.status === 'Accepted' &&
+          Boolean(n.agreedPrice) &&
+          !n.purchasedTxId &&
+          (n.buyerId === user.id || n.buyerEmail?.toLowerCase() === user.email.toLowerCase())
+      )
+    : undefined;
+
+  const effectivePrice = acceptedNegotiation?.agreedPrice ?? item.price;
+  const canQuickBuy = !isSold && !isOwner && item.action === 'Sell' && item.price > 0;
 
   const discountPct =
     item.originalPrice > 0 && item.action === 'Sell'
@@ -118,58 +137,87 @@ export default function ResourceCard({ item, onSelect }: ResourceCardProps) {
           </h3>
         </div>
 
-        <div className="mt-4 pt-3 border-t border-white/10 flex items-center justify-between gap-2">
-          <div>
-            {isSold ? (
-              <div className="flex items-baseline gap-2 font-mono-num">
-                <span className="text-sm font-black text-rose-300 uppercase">Sold</span>
-                <span className="text-xs text-slate-500 line-through">₹{item.price.toLocaleString('en-IN')}</span>
-              </div>
-            ) : item.action === 'Sell' ? (
-              <div className="flex items-baseline gap-2 font-mono-num">
-                <span className="text-lg font-extrabold text-white">₹{item.price.toLocaleString('en-IN')}</span>
-                {item.originalPrice > 0 && (
-                  <span className="text-xs text-slate-500 line-through">
-                    ₹{item.originalPrice.toLocaleString('en-IN')}
+        <div className="mt-4 pt-3 border-t border-white/10 space-y-2.5">
+          <div className="flex items-end justify-between gap-2">
+            <div>
+              {isSold ? (
+                <div className="flex items-baseline gap-2 font-mono-num">
+                  <span className="text-sm font-black text-rose-300 uppercase">Sold</span>
+                  <span className="text-xs text-slate-500 line-through">₹{item.price.toLocaleString('en-IN')}</span>
+                </div>
+              ) : item.action === 'Sell' ? (
+                <div className="flex flex-wrap items-baseline gap-1.5 font-mono-num">
+                  <span className="text-lg font-extrabold text-white">₹{effectivePrice.toLocaleString('en-IN')}</span>
+                  {acceptedNegotiation?.agreedPrice ? (
+                    <span className="text-[10px] font-sans font-bold px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300">
+                      Agreed
+                    </span>
+                  ) : (
+                    item.originalPrice > 0 && (
+                      <span className="text-xs text-slate-500 line-through">
+                        ₹{item.originalPrice.toLocaleString('en-IN')}
+                      </span>
+                    )
+                  )}
+                </div>
+              ) : item.action === 'Rent' ? (
+                <div className="flex items-baseline gap-2 font-mono-num">
+                  <span className="text-base font-extrabold text-amber-300">
+                    ₹{effectivePrice.toLocaleString('en-IN')}/{item.rentPeriodUnit || 'wk'}
                   </span>
-                )}
-              </div>
-            ) : item.action === 'Rent' ? (
-              <div className="flex items-baseline gap-2 font-mono-num">
-                <span className="text-base font-extrabold text-amber-300">
-                  ₹{item.price.toLocaleString('en-IN')}/{item.rentPeriodUnit || 'wk'}
+                  <span className="text-[11px] text-slate-400">Dep ₹{item.deposit || 0}</span>
+                </div>
+              ) : item.action === 'Donate' ? (
+                <span className="text-sm font-extrabold text-teal-300 font-mono-num">₹0 · Free Donation</span>
+              ) : item.action === 'Borrow' ? (
+                <span className="text-xs font-bold text-cyan-300 font-mono-num">
+                  Refundable Deposit: ₹{item.deposit || 0}
                 </span>
-                <span className="text-[11px] text-slate-400">Dep ₹{item.deposit || 0}</span>
-              </div>
-            ) : item.action === 'Donate' ? (
-              <span className="text-sm font-extrabold text-teal-300 font-mono-num">₹0 · Free Donation</span>
-            ) : item.action === 'Borrow' ? (
-              <span className="text-xs font-bold text-cyan-300 font-mono-num">
-                Refundable Deposit: ₹{item.deposit || 0}
-              </span>
-            ) : (
-              <span className="text-xs font-bold text-pink-300">Open to Swap</span>
+              ) : (
+                <span className="text-xs font-bold text-pink-300">Open to Swap</span>
+              )}
+              <p className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5">
+                <span className="truncate max-w-[125px]">{item.sellerName}</span>
+                {item.verified && <BadgeCheck className="w-3.5 h-3.5 text-teal-400 shrink-0" />}
+                <span className="inline-flex items-center gap-0.5 text-amber-300 font-mono-num">
+                  <Star className="w-3 h-3 fill-amber-300" /> {item.sellerRating}
+                </span>
+              </p>
+            </div>
+
+            {!canQuickBuy && (
+              <button
+                type="button"
+                onClick={() => onSelect(item)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1 transition whitespace-nowrap shrink-0 ${
+                  isSold
+                    ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-200'
+                    : 'bg-purple-500/20 hover:bg-purple-600 text-purple-100 hover:text-white'
+                }`}
+              >
+                {isSold ? 'Sold · Reviews' : 'View Details'} <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
             )}
-            <p className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5">
-              <span>{item.sellerName}</span>
-              {item.verified && <BadgeCheck className="w-3.5 h-3.5 text-teal-400 shrink-0" />}
-              <span className="inline-flex items-center gap-0.5 text-amber-300 font-mono-num">
-                <Star className="w-3 h-3 fill-amber-300" /> {item.sellerRating}
-              </span>
-            </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => onSelect(item)}
-            className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1 transition whitespace-nowrap shrink-0 ${
-              isSold
-                ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-200'
-                : 'bg-purple-500/20 hover:bg-purple-600 text-purple-100 hover:text-white'
-            }`}
-          >
-            {isSold ? 'Sold · Reviews' : 'View Details'} <ArrowUpRight className="w-3.5 h-3.5" />
-          </button>
+          {canQuickBuy && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => openQuickCheckout(item)}
+                className="flex-1 py-2 px-3 rounded-xl gradient-btn text-xs font-bold text-white flex items-center justify-center gap-1.5 whitespace-nowrap"
+              >
+                <Zap className="w-3.5 h-3.5" /> Buy Now ₹{effectivePrice.toLocaleString('en-IN')}
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelect(item)}
+                className="px-3 py-2 rounded-xl bg-white/10 hover:bg-purple-500/25 text-xs font-semibold text-purple-100 flex items-center gap-1 whitespace-nowrap"
+              >
+                Details <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </motion.div>

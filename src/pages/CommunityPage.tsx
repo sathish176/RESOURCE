@@ -4,7 +4,7 @@ import { useApp } from '../context/AppContext';
 import { DEPARTMENTS } from '../data/mockData';
 
 export default function CommunityPage() {
-  const { posts, addPost, likePost, addComment, messages, sendMessage, addReport, blockUser, blockedUsers, registeredAccounts, user } = useApp();
+  const { posts, addPost, likePost, addComment, messages, sendMessage, addReport, blockUser, blockedUsers, leaderboard, user } = useApp();
   const [channel, setChannel] = useState('All');
   const [postForm, setPostForm] = useState({
     title: '',
@@ -13,7 +13,7 @@ export default function CommunityPage() {
     type: 'Academic Discussions',
   });
   const [commentMap, setCommentMap] = useState<Record<string, string>>({});
-  const peerOptions = registeredAccounts
+  const peerOptions = leaderboard
     .filter((a) => a.email.toLowerCase() !== user?.email.toLowerCase())
     .map((a) => `${a.name} (${a.department})`);
   const [dmTarget, setDmTarget] = useState(peerOptions[0] || '');

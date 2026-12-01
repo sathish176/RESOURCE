@@ -11,7 +11,7 @@ export default function MarketplacePage({
 }: {
   onSelectResource: (item: ResourceItem) => void;
 }) {
-  const { user, resources, categories, recordSearchLog, showToast } = useApp();
+  const { user, resources, categories, recordSearchLog, showToast, apiFetch } = useApp();
   const [params] = useSearchParams();
 
   const [q, setQ] = useState(params.get('q') || '');
@@ -22,9 +22,14 @@ export default function MarketplacePage({
   const [condition, setCondition] = useState('All');
   const [action, setAction] = useState('All');
   const [availability, setAvailability] = useState('All');
-  const [maxPrice, setMaxPrice] = useState(5000);
+  const [maxPrice, setMaxPrice] = useState<number | null>(null);
   const [sortBy, setSortBy] = useState('newest');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+
+  const catalogMaxPrice = useMemo(
+    () => Math.max(5000, ...resources.map((r) => r.price || 0)),
+    [resources]
+  );
 
   // AI Smart Resource Matching state
   const [aiQuery, setAiQuery] = useState('');
@@ -43,9 +48,8 @@ export default function MarketplacePage({
     setAiLoading(true);
     setAiError('');
     try {
-      const res = await fetch('/api/ai/smart-match', {
+      const res = await apiFetch('/api/ai/smart-match', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: trimmed,
           department: user?.department || dept,
@@ -103,7 +107,7 @@ export default function MarketplacePage({
         const matchCond = condition === 'All' || r.condition === condition;
         const matchAct = action === 'All' || r.action === action;
         const matchAvail = availability === 'All' || r.status === availability;
-        const matchPrice = (r.price || 0) <= maxPrice;
+        const matchPrice = maxPrice === null || (r.price || 0) <= maxPrice;
         return (
           matchQ &&
           matchDept &&
@@ -309,16 +313,30 @@ export default function MarketplacePage({
             <option value="Completed">Completed</option>
           </select>
           <div className="px-1">
-            <label className="text-[11px] text-teal-300 block font-mono-num">
-              Max Price: ₹{maxPrice.toLocaleString('en-IN')}
-            </label>
+            <div className="flex items-center justify-between text-[11px] text-teal-300 font-mono-num">
+              <span>
+                {maxPrice === null ? 'Max Price: Any' : `Max: ₹${maxPrice.toLocaleString('en-IN')}`}
+              </span>
+              {maxPrice !== null && (
+                <button
+                  type="button"
+                  onClick={() => setMaxPrice(null)}
+                  className="text-[10px] text-purple-300 hover:underline"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
             <input
               type="range"
               min={0}
-              max={5000}
+              max={catalogMaxPrice}
               step={50}
-              value={maxPrice}
-              onChange={(e) => setMaxPrice(Number(e.target.value))}
+              value={maxPrice ?? catalogMaxPrice}
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                setMaxPrice(val >= catalogMaxPrice ? null : val);
+              }}
               className="w-full accent-purple-500"
             />
           </div>

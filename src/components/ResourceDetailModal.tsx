@@ -14,17 +14,15 @@ import {
   Phone,
   MessageCircle,
   CheckCircle2,
-  Smartphone,
-  CreditCard,
-  Landmark,
-  Wallet,
   Video,
   Box,
+  Pencil,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
 import { formatWhatsAppLink } from '../data/mockData';
-import type { PaymentMethod, ResourceItem } from '../types';
+import PaymentCheckoutModal from './PaymentCheckoutModal';
+import type { PaymentCheckoutRequest, ResourceItem } from '../types';
 
 interface ResourceDetailModalProps {
   item: ResourceItem | null;
@@ -38,39 +36,16 @@ const RENT_PERIODS = [
   { label: '1 Semester (12 Weeks)', weeks: 12 },
 ];
 
-const PAYMENT_OPTIONS: Array<{
-  method: PaymentMethod;
-  tag: string;
-  group: 'upi' | 'card' | 'bank' | 'cash';
-}> = [
-  { method: 'Google Pay (GPay)', tag: 'UPI Instant', group: 'upi' },
-  { method: 'PhonePe', tag: 'UPI Instant', group: 'upi' },
-  { method: 'Paytm', tag: 'UPI / Wallet', group: 'upi' },
-  { method: 'BHIM / Other UPI', tag: 'Any UPI App', group: 'upi' },
-  { method: 'Credit / Debit Card', tag: 'Visa / RuPay / MC', group: 'card' },
-  { method: 'Net Banking', tag: 'All Indian Banks', group: 'bank' },
-  { method: 'Cash on Campus Handover', tag: 'Pay in Person', group: 'cash' },
-  { method: 'Mutual Deal (Settle with Owner)', tag: 'Buyer ↔ Owner Mutual', group: 'cash' },
-];
-
-const BANKS = [
-  'State Bank of India (SBI)',
-  'HDFC Bank',
-  'ICICI Bank',
-  'Axis Bank',
-  'Indian Bank',
-  'Canara Bank',
-  'Karur Vysya Bank (KVB)',
-];
-
 export default function ResourceDetailModal({ item, onClose }: ResourceDetailModalProps) {
   const {
     user,
     resources,
     wishlist,
+    negotiations,
     toggleWishlist,
     createTransaction,
     submitNegotiation,
+    respondNegotiation,
     sendMessage,
     addReport,
     addReview,
@@ -88,19 +63,15 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
   const [negOpen, setNegOpen] = useState(false);
   const [negPrice, setNegPrice] = useState<number>(0);
   const [negNote, setNegNote] = useState('');
+  const [buyerCounterPrice, setBuyerCounterPrice] = useState<string>('');
   const [selectedWeeks, setSelectedWeeks] = useState<number>(1);
   const [rentMutualNote, setRentMutualNote] = useState('');
   const [rentReturnDate, setRentReturnDate] = useState('');
   const [damageFineAgreed, setDamageFineAgreed] = useState(true);
   const [buyerPhone, setBuyerPhone] = useState(user?.phone || '');
   const [buyerWhatsapp, setBuyerWhatsapp] = useState(user?.whatsapp || '');
-
-  // Online Payment State
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Google Pay (GPay)');
-  const [upiId, setUpiId] = useState('');
-  const [cardLast4, setCardLast4] = useState('');
-  const [cardHolder, setCardHolder] = useState(user?.name || '');
-  const [selectedBank, setSelectedBank] = useState(BANKS[0]);
+  const [checkoutRequest, setCheckoutRequest] = useState<PaymentCheckoutRequest | null>(null);
+  const [submittingNonPay, setSubmittingNonPay] = useState(false);
 
   // Always read latest version of the resource from context so status/reviews update immediately
   const liveItem = item ? resources.find((r) => r.id === item.id) || item : null;
@@ -110,19 +81,17 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
       setActiveMediaIdx(0);
       setImgError(false);
       setNegOpen(false);
-      setNegPrice(item.price > 0 ? Math.max(50, Math.round(item.price * 0.85)) : 0);
+      setNegPrice(item.price > 0 ? Math.max(1, Math.round(item.price * 0.85)) : 0);
       setNegNote('');
+      setBuyerCounterPrice('');
       setSelectedWeeks(1);
       setRentMutualNote('');
       setRentReturnDate('');
       setDamageFineAgreed(true);
       setBuyerPhone(user?.phone || '');
       setBuyerWhatsapp(user?.whatsapp || '');
-      setPaymentMethod(item.action === 'Rent' ? 'Mutual Deal (Settle with Owner)' : 'Google Pay (GPay)');
-      setUpiId('');
-      setCardLast4('');
-      setCardHolder(user?.name || '');
-      trackView(item.id);
+      setCheckoutRequest(null);
+      void trackView(item.id);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item?.id]);
@@ -130,7 +99,11 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
   if (!liveItem) return null;
 
   const isSold = liveItem.status === 'Sold';
-  const isOwner = Boolean(user && liveItem.sellerId === user.id);
+  const isOwner = Boolean(
+    user &&
+      (liveItem.sellerId === user.id ||
+        (liveItem.sellerEmail && liveItem.sellerEmail.toLowerCase() === user.email.toLowerCase()))
+  );
   const isWishlisted = wishlist.includes(liveItem.id);
   const savings =
     liveItem.originalPrice > 0 && liveItem.action === 'Sell'
@@ -145,57 +118,84 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
   const totalRentCost = liveItem.action === 'Rent' ? liveItem.price * rentPeriod.weeks : 0;
   const damageFineAmount = liveItem.damageFineAmount || 300;
   const needsPayment = !isSold && (liveItem.action === 'Sell' || liveItem.action === 'Rent') && liveItem.price > 0;
-  const selectedPaymentMeta = PAYMENT_OPTIONS.find((p) => p.method === paymentMethod) || PAYMENT_OPTIONS[0];
 
-  const handlePrimaryAction = () => {
-    const txType = liveItem.action === 'Sell' ? 'Purchase' : liveItem.action;
-    if (txType === 'Rent' && !damageFineAgreed) {
-      showToast('Please accept the rental damage fine policy before booking.', 'error');
+  // Buyer's active negotiation for this listing
+  const myNegotiation = user
+    ? negotiations.find(
+        (n) =>
+          n.resourceId === liveItem.id &&
+          (n.buyerId === user.id || n.buyerEmail?.toLowerCase() === user.email.toLowerCase()) &&
+          !n.purchasedTxId
+      )
+    : undefined;
+
+  const acceptedNegotiationId =
+    myNegotiation?.status === 'Accepted' && myNegotiation.agreedPrice ? myNegotiation.id : undefined;
+  const effectiveUnitPrice = acceptedNegotiationId ? myNegotiation!.agreedPrice! : liveItem.price;
+  const effectiveCheckoutAmount =
+    liveItem.action === 'Rent' ? effectiveUnitPrice * rentPeriod.weeks : effectiveUnitPrice;
+  const listedCheckoutAmount =
+    liveItem.action === 'Rent' ? liveItem.price * rentPeriod.weeks : liveItem.price;
+
+  const openCheckoutWithValidation = (amountInr: number, negotiationId?: string) => {
+    if (liveItem.action === 'Rent' && !damageFineAgreed) {
+      showToast('Please accept the mutual rental damage policy before booking.', 'error');
       return;
     }
-    let paymentReference: string | undefined;
+    setCheckoutRequest({
+      actionType: liveItem.action === 'Rent' ? 'Rent' : 'Purchase',
+      resourceId: liveItem.id,
+      resourceName: liveItem.name,
+      sellerName: liveItem.sellerName,
+      sellerDepartment: liveItem.department,
+      sellerRouteVerified: liveItem.sellerRouteVerified,
+      sellerPayoutConfigured: liveItem.sellerPayoutConfigured,
+      listedPriceInr: listedCheckoutAmount,
+      amountInr,
+      paymentMethod: 'Google Pay (GPay)',
+      negotiationId,
+      rentWeeks: liveItem.action === 'Rent' ? rentPeriod.weeks : undefined,
+      rentReturnDate: liveItem.action === 'Rent' && rentReturnDate ? rentReturnDate : undefined,
+      rentMutualNote: liveItem.action === 'Rent' && rentMutualNote.trim() ? rentMutualNote.trim() : undefined,
+      buyerPhone: buyerPhone.trim(),
+      buyerWhatsapp: (buyerWhatsapp || buyerPhone).trim(),
+    });
+  };
 
+  const handlePrimaryAction = async () => {
+    if (isOwner) {
+      showToast('This is your own listing.', 'error');
+      return;
+    }
     if (needsPayment) {
-      if (selectedPaymentMeta.group === 'upi') {
-        const cleanUpi = upiId.trim();
-        if (cleanUpi && !cleanUpi.includes('@')) {
-          showToast('Enter a valid UPI ID (e.g. yourname@okicici) or leave blank for instant app intent.', 'error');
-          return;
-        }
-        paymentReference = cleanUpi ? `${paymentMethod.split(' ')[0].toUpperCase()} (${cleanUpi})` : `UPI-${Date.now().toString().slice(-6)}`;
-      } else if (selectedPaymentMeta.group === 'card') {
-        const digits = cardLast4.replace(/\D/g, '');
-        if (digits.length > 0 && digits.length < 4) {
-          showToast('Please enter the last 4 digits of your card.', 'error');
-          return;
-        }
-        paymentReference = digits ? `CARD •••• ${digits.slice(-4)}` : `CARD-${Date.now().toString().slice(-6)}`;
-      } else if (selectedPaymentMeta.group === 'bank') {
-        paymentReference = `${selectedBank.split('(')[0].trim()} · NB-${Date.now().toString().slice(-5)}`;
-      } else {
-        paymentReference = paymentMethod;
-      }
+      openCheckoutWithValidation(effectiveCheckoutAmount, acceptedNegotiationId);
+      return;
     }
 
-    createTransaction(liveItem, txType, {
+    const txType: 'Donate' | 'Borrow' | 'Exchange' =
+      liveItem.action === 'Donate'
+        ? 'Donate'
+        : liveItem.action === 'Exchange'
+        ? 'Exchange'
+        : 'Borrow';
+
+    setSubmittingNonPay(true);
+    const ok = await createTransaction(liveItem, txType, {
       counterOffer: liveItem.action === 'Exchange' ? counterOffer || 'Open to matching item' : undefined,
-      rentDuration: liveItem.action === 'Rent' ? rentPeriod.label : undefined,
-      returnDate: liveItem.action === 'Rent' && rentReturnDate ? rentReturnDate : undefined,
-      note: liveItem.action === 'Rent' && rentMutualNote.trim() ? rentMutualNote.trim() : undefined,
-      totalAmount: liveItem.action === 'Rent' ? totalRentCost : undefined,
+      returnDate: undefined,
+      note: undefined,
       buyerPhone,
       buyerWhatsapp,
-      paymentMethod: needsPayment ? paymentMethod : undefined,
-      paymentReference,
     });
-    if (txType !== 'Purchase') {
+    setSubmittingNonPay(false);
+    if (ok) {
       onClose();
     }
   };
 
-  const handleNegotiateSubmit = (e: React.FormEvent) => {
+  const handleNegotiateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const ok = submitNegotiation(liveItem, negPrice, negNote, buyerPhone, buyerWhatsapp);
+    const ok = await submitNegotiation(liveItem, negPrice, negNote, buyerPhone, buyerWhatsapp);
     if (ok) {
       setNegOpen(false);
       setNegNote('');
@@ -362,7 +362,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                 {isOwner && (
                   <button
                     type="button"
-                    onClick={() => updateResourceStatus(liveItem.id, 'Available')}
+                    onClick={() => void updateResourceStatus(liveItem.id, 'Available')}
                     className="px-2.5 py-1 rounded-lg bg-white/15 text-white font-bold shrink-0"
                   >
                     Relist
@@ -398,11 +398,113 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                     <TrendingDown className="w-3.5 h-3.5" /> Save ₹{savings.toLocaleString('en-IN')}
                   </span>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    {liveItem.negotiable ? 'Affordable · Negotiable' : 'Affordable Campus Deal'}
+                    {liveItem.negotiable ? 'Seller Open to Negotiation' : 'Direct Seller Pricing'}
                   </p>
                 </div>
               )}
             </div>
+
+            {/* Active Negotiation Box for Current Buyer */}
+            {myNegotiation && !isOwner && !isSold && (
+              <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-400/35 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-amber-200 flex items-center gap-1.5">
+                    <Handshake className="w-4 h-4" /> Your Active Negotiation
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-white/10 font-bold text-white">
+                    {myNegotiation.status}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-3 font-mono-num text-[11px]">
+                  <span className="text-slate-300">Listed: ₹{myNegotiation.listedPrice}</span>
+                  <span className="text-amber-300 font-bold">Your Offer: ₹{myNegotiation.offeredPrice}</span>
+                  {myNegotiation.counterPrice && (
+                    <span className="text-purple-300 font-bold">Seller Counter: ₹{myNegotiation.counterPrice}</span>
+                  )}
+                  {myNegotiation.agreedPrice && (
+                    <span className="text-teal-300 font-bold">Agreed Price: ₹{myNegotiation.agreedPrice}</span>
+                  )}
+                </div>
+
+                {myNegotiation.history && myNegotiation.history.length > 0 && (
+                  <div className="space-y-1 max-h-28 overflow-y-auto bg-[#0A081C] rounded-xl p-2 border border-white/10">
+                    {myNegotiation.history.map((h) => (
+                      <div key={h.id} className="text-[11px] flex justify-between gap-2 text-slate-300">
+                        <span>
+                          <strong className="text-white">{h.actorName}</strong> ({h.actorRole}): {h.action}
+                          {h.price !== undefined ? ` ₹${h.price}` : ''}
+                          {h.message ? ` — "${h.message}"` : ''}
+                        </span>
+                        <span className="text-[10px] text-slate-500 font-mono-num shrink-0">{h.timestamp}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {myNegotiation.status === 'Countered' && myNegotiation.counterPrice && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void respondNegotiation(myNegotiation.id, 'Accepted')}
+                      className="px-3 py-1.5 rounded-lg bg-teal-500 text-slate-950 font-bold"
+                    >
+                      Accept ₹{myNegotiation.counterPrice}
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      value={buyerCounterPrice}
+                      onChange={(e) => setBuyerCounterPrice(e.target.value)}
+                      placeholder="New offer ₹"
+                      className="w-24 px-2 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white font-mono-num"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const val = Number(buyerCounterPrice);
+                        if (!val || val <= 0) {
+                          showToast('Enter a valid positive counter-offer in ₹.', 'error');
+                          return;
+                        }
+                        void respondNegotiation(myNegotiation.id, 'Countered', val);
+                        setBuyerCounterPrice('');
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-purple-500/30 text-purple-100 font-bold"
+                    >
+                      Counter Back
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void respondNegotiation(myNegotiation.id, 'Declined')}
+                      className="px-3 py-1.5 rounded-lg bg-rose-500/25 text-rose-200 font-bold"
+                    >
+                      Decline
+                    </button>
+                  </div>
+                )}
+
+                {myNegotiation.status === 'Accepted' && myNegotiation.agreedPrice && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openCheckoutWithValidation(
+                        liveItem.action === 'Rent'
+                          ? myNegotiation.agreedPrice! * rentPeriod.weeks
+                          : myNegotiation.agreedPrice!,
+                        myNegotiation.id
+                      )
+                    }
+                    className="w-full py-2.5 rounded-xl gradient-btn text-white font-bold"
+                  >
+                    Buy Now at Agreed Price ₹
+                    {(liveItem.action === 'Rent'
+                      ? myNegotiation.agreedPrice * rentPeriod.weeks
+                      : myNegotiation.agreedPrice
+                    ).toLocaleString('en-IN')}
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Mutual Rent Deal & Return Damage Policy */}
             {!isSold && liveItem.action === 'Rent' && (
@@ -520,89 +622,8 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
               </span>
             </div>
 
-            {/* Online Payment Methods (GPay, PhonePe, Paytm, BHIM UPI, Cards, Net Banking, Cash) */}
-            {needsPayment && (
-              <div className="p-3.5 rounded-2xl bg-[#0A081C] border border-teal-400/30 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between">
-                  <p className="font-bold text-teal-300 flex items-center gap-1.5">
-                    <Wallet className="w-4 h-4" /> Choose Online Payment Method
-                  </p>
-                  <span className="text-[10px] text-slate-400">UPI · Cards · Net Banking</span>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                  {PAYMENT_OPTIONS.map((opt) => {
-                    const active = paymentMethod === opt.method;
-                    return (
-                      <button
-                        type="button"
-                        key={opt.method}
-                        onClick={() => setPaymentMethod(opt.method)}
-                        className={`p-2 rounded-xl border text-left transition ${
-                          active
-                            ? 'bg-teal-500/20 border-teal-400 text-white'
-                            : 'bg-white/5 border-white/10 text-slate-300 hover:border-purple-400/40'
-                        }`}
-                      >
-                        <p className="font-bold text-[11px] leading-tight">{opt.method}</p>
-                        <p className="text-[10px] text-teal-300/90 mt-0.5">{opt.tag}</p>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {selectedPaymentMeta.group === 'upi' && (
-                  <div className="flex items-center gap-2 pt-1">
-                    <Smartphone className="w-4 h-4 text-teal-300 shrink-0" />
-                    <input
-                      value={upiId}
-                      onChange={(e) => setUpiId(e.target.value)}
-                      placeholder={`Enter ${paymentMethod} UPI ID (e.g. yourname@okicici)`}
-                      className="flex-1 px-3 py-2 rounded-xl bg-white/5 border border-teal-400/25 text-white text-xs"
-                    />
-                  </div>
-                )}
-
-                {selectedPaymentMeta.group === 'card' && (
-                  <div className="grid grid-cols-3 gap-2 pt-1">
-                    <div className="col-span-2 flex items-center gap-2">
-                      <CreditCard className="w-4 h-4 text-purple-300 shrink-0" />
-                      <input
-                        value={cardHolder}
-                        onChange={(e) => setCardHolder(e.target.value)}
-                        placeholder="Cardholder Name"
-                        className="w-full px-3 py-2 rounded-xl bg-white/5 border border-purple-400/25 text-white text-xs"
-                      />
-                    </div>
-                    <input
-                      maxLength={4}
-                      value={cardLast4}
-                      onChange={(e) => setCardLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                      placeholder="Last 4 digits"
-                      className="px-3 py-2 rounded-xl bg-white/5 border border-purple-400/25 text-white text-xs font-mono-num"
-                    />
-                  </div>
-                )}
-
-                {selectedPaymentMeta.group === 'bank' && (
-                  <div className="flex items-center gap-2 pt-1">
-                    <Landmark className="w-4 h-4 text-cyan-300 shrink-0" />
-                    <select
-                      value={selectedBank}
-                      onChange={(e) => setSelectedBank(e.target.value)}
-                      className="flex-1 px-3 py-2 rounded-xl bg-[#13102E] border border-cyan-400/25 text-white text-xs"
-                    >
-                      {BANKS.map((b) => (
-                        <option key={b}>{b}</option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Buyer Contact Inputs so Seller can Contact Buyer */}
-            {!isSold && (
+            {/* Contact Inputs ONLY shown inline for non-paid Borrow/Donate/Exchange if missing on profile */}
+            {!isSold && !isOwner && !needsPayment && (!user?.phone || !user?.whatsapp) && (
               <div className="p-3 rounded-2xl bg-[#0A081C] border border-purple-500/20 space-y-2 text-xs">
                 <p className="font-semibold text-purple-200">
                   Your Contact Numbers (Shared with {liveItem.sellerName} to coordinate pickup)
@@ -626,27 +647,33 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
               </div>
             )}
 
-            {/* Primary CTA + Negotiate Button */}
-            <div className="flex flex-col sm:flex-row gap-2">
-              <button
-                type="button"
-                disabled={isSold}
-                onClick={handlePrimaryAction}
-                className="flex-1 py-3 px-4 rounded-xl gradient-btn font-bold text-sm text-white disabled:opacity-45 disabled:cursor-not-allowed"
-              >
-                {isSold
-                  ? 'Product Sold Out'
-                  : liveItem.action === 'Sell'
-                  ? `Pay ₹${liveItem.price.toLocaleString('en-IN')} via ${paymentMethod}`
-                  : liveItem.action === 'Rent'
-                  ? `Pay ₹${totalRentCost.toLocaleString('en-IN')} (${rentPeriod.weeks}w) · ${paymentMethod}`
-                  : liveItem.action === 'Donate'
-                  ? 'Request Free Donation'
-                  : liveItem.action === 'Borrow'
-                  ? `Request to Borrow (${liveItem.borrowDuration || '14 Days'})`
-                  : 'Propose Exchange Swap'}
-              </button>
-              {!isSold && (liveItem.action === 'Sell' || liveItem.action === 'Rent') && (
+            {/* Primary CTA + Negotiate + Owner Actions */}
+            <div className="flex flex-wrap gap-2">
+              {!isOwner && (
+                <button
+                  type="button"
+                  disabled={isSold || submittingNonPay}
+                  onClick={() => void handlePrimaryAction()}
+                  className="flex-1 min-w-[200px] py-3.5 px-4 rounded-xl gradient-btn font-bold text-sm text-white disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {isSold
+                    ? 'Product Sold Out'
+                    : submittingNonPay
+                    ? 'Submitting...'
+                    : liveItem.action === 'Sell'
+                    ? `Buy Now ₹${effectiveCheckoutAmount.toLocaleString('en-IN')}${
+                        acceptedNegotiationId ? ' (Agreed Price)' : ''
+                      }`
+                    : liveItem.action === 'Rent'
+                    ? `Rent Now ₹${effectiveCheckoutAmount.toLocaleString('en-IN')} (${rentPeriod.weeks}w)`
+                    : liveItem.action === 'Donate'
+                    ? 'Request Free Donation'
+                    : liveItem.action === 'Borrow'
+                    ? `Request to Borrow (${liveItem.borrowDuration || '14 Days'})`
+                    : 'Propose Exchange Swap'}
+                </button>
+              )}
+              {!isSold && !isOwner && (liveItem.action === 'Sell' || liveItem.action === 'Rent') && (
                 <button
                   type="button"
                   onClick={() => setNegOpen(!negOpen)}
@@ -655,10 +682,19 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                   <Handshake className="w-4 h-4 text-teal-300" /> Negotiate Price
                 </button>
               )}
+              {isOwner && (
+                <Link
+                  to={`/upload?edit=${encodeURIComponent(liveItem.id)}`}
+                  onClick={onClose}
+                  className="py-3 px-4 rounded-xl bg-purple-500/25 hover:bg-purple-500/40 border border-purple-400/35 text-xs font-bold text-white flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Pencil className="w-3.5 h-3.5" /> Edit Listing
+                </Link>
+              )}
               {isOwner && !isSold && (
                 <button
                   type="button"
-                  onClick={() => updateResourceStatus(liveItem.id, 'Sold')}
+                  onClick={() => void updateResourceStatus(liveItem.id, 'Sold')}
                   className="py-3 px-3.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/35 text-xs font-bold text-rose-200 whitespace-nowrap"
                 >
                   Mark Sold
@@ -667,9 +703,9 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
             </div>
 
             {/* Price Negotiation Panel */}
-            {negOpen && !isSold && (
+            {negOpen && !isSold && !isOwner && (
               <form
-                onSubmit={handleNegotiateSubmit}
+                onSubmit={(e) => void handleNegotiateSubmit(e)}
                 className="p-3.5 rounded-2xl bg-[#0A081C] border border-teal-400/35 space-y-2.5 text-xs"
               >
                 <p className="font-bold text-teal-300">
@@ -707,7 +743,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                sendMessage(`${liveItem.sellerName} (${liveItem.department})`, msgText);
+                void sendMessage(`${liveItem.sellerName} (${liveItem.department})`, msgText);
                 setMsgText('');
               }}
               className="flex gap-2"
@@ -752,7 +788,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  addReview(liveItem.id, reviewRating, reviewText);
+                  void addReview(liveItem.id, reviewRating, reviewText);
                   setReviewText('');
                 }}
                 className="space-y-2 bg-white/5 p-3 rounded-2xl"
@@ -797,7 +833,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
 
             <button
               type="button"
-              onClick={() => addReport(liveItem.name, 'User flagged listing for review')}
+              onClick={() => void addReport(liveItem.name, 'User flagged listing for review')}
               className="text-xs text-slate-500 hover:text-rose-400 flex items-center gap-1"
             >
               <ShieldAlert className="w-3.5 h-3.5" /> Report listing
@@ -805,6 +841,16 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
           </div>
         </div>
       </motion.div>
+
+      <PaymentCheckoutModal
+        request={checkoutRequest}
+        onClose={() => setCheckoutRequest(null)}
+        onSuccess={() => {
+          setCheckoutRequest(null);
+          onClose();
+        }}
+      />
     </div>
   );
 }
+

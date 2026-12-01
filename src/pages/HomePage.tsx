@@ -61,7 +61,10 @@ function AnimatedCounter({
   useEffect(() => {
     if (!inView) return;
     let start = valRef.current;
-    if (start === target) return;
+    if (start === target) {
+      setVal(target);
+      return;
+    }
     const diff = target - start;
     const step = diff > 0 ? Math.max(1, diff / 35) : Math.min(-1, diff / 35);
     const id = window.setInterval(() => {
@@ -100,8 +103,9 @@ export default function HomePage({
     categories,
     departmentStats,
     crossDepartmentMatches,
-    registeredAccounts,
+    leaderboard,
     loggedInMembersCount,
+    totalRegisteredUsers,
     transactions,
     posts,
     showToast,
@@ -420,16 +424,22 @@ export default function HomePage({
             Live PSG iTech Campus Metrics
           </span>
           {[
-            { label: 'Active Catalog Listings', value: resources.length, suffix: '' },
-            { label: 'Logged-In PSG iTech Members', value: loggedInMembersCount, suffix: '' },
-            { label: 'Departments Participating', value: 10, suffix: ' / 10' },
-            { label: 'Campus Orders & Handovers', value: transactions.length, suffix: '' },
+            { label: 'Active Catalog Listings', value: resources.length, suffix: '', sub: 'Shared across all 10 depts' },
+            {
+              label: 'Logged-In PSG iTech Members',
+              value: loggedInMembersCount,
+              suffix: '',
+              sub: `${totalRegisteredUsers} registered @psgitech.ac.in`,
+            },
+            { label: 'Departments Participating', value: 10, suffix: ' / 10', sub: 'Campus-wide ecosystem' },
+            { label: 'Campus Orders & Handovers', value: transactions.length, suffix: '', sub: 'Real-time synced' },
           ].map((stat) => (
             <div key={stat.label}>
               <p className="text-2xl sm:text-3xl font-black gradient-text">
                 <AnimatedCounter target={stat.value} suffix={stat.suffix} />
               </p>
               <p className="text-xs sm:text-sm text-slate-300 mt-1 font-medium">{stat.label}</p>
+              <p className="text-[11px] text-teal-300/80 mt-0.5 font-mono-num">{stat.sub}</p>
             </div>
           ))}
         </div>
@@ -899,7 +909,7 @@ export default function HomePage({
             </Link>
           </div>
           <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
-            {registeredAccounts
+            {leaderboard
               .slice()
               .sort((a, b) => b.greenPoints - a.greenPoints)
               .map((m) => {
@@ -928,7 +938,7 @@ export default function HomePage({
                             )}
                           </div>
                           <p className="text-xs text-purple-300">
-                            {m.department} · {m.academicYear} ({m.semester})
+                            {m.department} · Verified PSG iTech Member
                           </p>
                         </div>
                       </div>
@@ -936,7 +946,6 @@ export default function HomePage({
                         <Award className="w-3.5 h-3.5" /> {m.greenPoints} GP
                       </span>
                     </div>
-                    <p className="text-xs text-slate-400 mt-2">{m.bio || 'Verified PSG iTech RE:SOURCE member.'}</p>
                   </div>
                 );
               })}

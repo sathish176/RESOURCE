@@ -65,14 +65,12 @@ export function isPsgCollegeEmail(email: string): boolean {
 }
 
 export const PRICE_RULES = {
-  RECOMMENDED_AFFORDABLE_PERCENT: 0.6, // Recommended <= 60% of Original MRP for fast student sales
-  MAX_AFFORDABLE_PERCENT: 0.85, // Sellers can price freely up to 85% MRP (must remain affordable below retail)
-  HARD_CAMPUS_CAP_INR: 5000, // Flexible upper ceiling for high-value electronics/kits
+  RECOMMENDED_AFFORDABLE_PERCENT: 0.6, // Optional guide only; sellers set any valid price >= ₹1
 };
 
 export function calculateRecommendedPrice(originalPrice: number): number {
   if (!originalPrice || Number(originalPrice) <= 0) return 500;
-  return Math.floor(Number(originalPrice) * PRICE_RULES.RECOMMENDED_AFFORDABLE_PERCENT);
+  return Math.max(1, Math.floor(Number(originalPrice) * PRICE_RULES.RECOMMENDED_AFFORDABLE_PERCENT));
 }
 
 export const ASSETS = {

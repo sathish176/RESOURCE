@@ -523,7 +523,7 @@ export function Navbar() {
 }
 
 export function AuthFormCard({ onClose }: { onClose?: () => void }) {
-  const { registerAccount, loginWithPassword, requestPasswordReset, resetPasswordWithCode, registeredAccounts } =
+  const { registerAccount, loginWithPassword, requestPasswordReset, resetPasswordWithCode, totalRegisteredUsers } =
     useApp();
 
   const [mode, setMode] = useState<'login' | 'register' | 'forgot'>('login');
@@ -643,7 +643,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
       return;
     }
     setSubmitting(true);
-    const resetRes = await resetPasswordWithCode(form.email, newPassword);
+    const resetRes = await resetPasswordWithCode(form.email, enteredCode, newPassword);
     setSubmitting(false);
     if (!resetRes.ok) {
       setErrorMsg(resetRes.error || 'Could not reset password.');
@@ -774,9 +774,9 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
                 {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
             </div>
-            {registeredAccounts.length === 0 && (
+            {totalRegisteredUsers === 0 && (
               <p className="text-[11px] text-amber-200/90 mt-2">
-                First time on this device? Switch to{' '}
+                First time on RE:SOURCE? Switch to{' '}
                 <button
                   type="button"
                   onClick={() => switchMode('register')}

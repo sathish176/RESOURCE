@@ -29,7 +29,7 @@ interface ChatTurn {
 const CHAT_STORAGE_PREFIX = 'resource_psgitech_chat_v1_';
 
 export default function CampusChatbot() {
-  const { user, resources } = useApp();
+  const { user, resources, apiFetch } = useApp();
   const location = useLocation();
   const [open, setOpen] = useState(false);
   const [roleMode, setRoleMode] = useState<ChatRoleMode>('advisor');
@@ -103,9 +103,8 @@ export default function CampusChatbot() {
     setLoading(true);
 
     try {
-      const res = await fetch('/api/ai/chat', {
+      const res = await apiFetch('/api/ai/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: trimmed,
           history: priorHistory,

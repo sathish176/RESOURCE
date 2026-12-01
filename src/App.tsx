@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { AppProvider, useApp } from './context/AppContext';
 import { Navbar, AuthModal, PsgLoginGate, ToastBanner, Footer } from './components/BrandAndLayout';
 import ResourceDetailModal from './components/ResourceDetailModal';
+import PaymentCheckoutModal from './components/PaymentCheckoutModal';
 import CampusChatbot from './components/CampusChatbot';
 import { isPsgCollegeEmail } from './data/mockData';
 import HomePage from './pages/HomePage';
@@ -31,8 +32,19 @@ function ScrollToTop() {
 }
 
 function AppShell() {
-  const { user } = useApp();
+  const { user, sessionChecked, quickCheckoutRequest, closeQuickCheckout } = useApp();
   const [selectedResource, setSelectedResource] = useState<ResourceItem | null>(null);
+
+  if (!sessionChecked) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#070615] text-slate-200">
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-10 h-10 rounded-full border-2 border-purple-500 border-t-teal-300 animate-spin" />
+          <p className="text-xs text-slate-400">Verifying PSG iTech session...</p>
+        </div>
+      </div>
+    );
+  }
 
   if (!user || !isPsgCollegeEmail(user.email)) {
     return (
@@ -68,6 +80,11 @@ function AppShell() {
       </main>
       <Footer />
       <ResourceDetailModal item={selectedResource} onClose={() => setSelectedResource(null)} />
+      <PaymentCheckoutModal
+        request={quickCheckoutRequest}
+        onClose={closeQuickCheckout}
+        onSuccess={closeQuickCheckout}
+      />
       <CampusChatbot />
       <AuthModal />
       <ToastBanner />

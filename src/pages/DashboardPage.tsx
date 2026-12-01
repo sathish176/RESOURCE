@@ -16,11 +16,19 @@ import {
   Star,
   Wallet,
   ShieldAlert,
+  Trash2,
+  Scale,
+  X,
+  Landmark,
+  BadgeCheck,
+  Info,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { DEPARTMENTS, formatWhatsAppLink, getCreatorByEmail } from '../data/mockData';
 import ResourceCard from '../components/ResourceCard';
-import type { AcademicYear, DepartmentCode, PaymentMethod, ResourceItem } from '../types';
+import PaymentCheckoutModal from '../components/PaymentCheckoutModal';
+import MediationHub from '../components/MediationHub';
+import type { AcademicYear, DepartmentCode, PaymentCheckoutRequest, PaymentMethod, ResourceItem } from '../types';
 
 export default function DashboardPage({
   onSelectResource,
@@ -29,7 +37,7 @@ export default function DashboardPage({
 }) {
   const {
     user,
-    registeredAccounts,
+    leaderboard,
     resources,
     wishlist,
     recentlyViewed,
@@ -37,23 +45,38 @@ export default function DashboardPage({
     negotiations,
     respondNegotiation,
     updateResourceStatus,
+    deleteResource,
     updateTransactionStatus,
     chargeDamageFine,
-    payDamageFine,
     updateAccountDetails,
+    saveSellerPayoutAccount,
     notifications,
     crossDepartmentMatches,
     recommendedForMyDept,
     recommendedAcrossCampus,
     setAuthModalOpen,
+    showToast,
   } = useApp();
 
   const [params] = useSearchParams();
   const [editingProfile, setEditingProfile] = useState(params.get('edit') === '1');
+  const [payoutOpen, setPayoutOpen] = useState(false);
+  const [payoutSaving, setPayoutSaving] = useState(false);
+  const [payoutForm, setPayoutForm] = useState({
+    legalName: user?.payoutAccount?.legalName || user?.name || '',
+    bankAccountNumber: '',
+    ifscCode: user?.payoutAccount?.ifscCode || '',
+    upiVpa: user?.payoutAccount?.upiVpa || '',
+    razorpayAccountId: user?.payoutAccount?.razorpayAccountId || '',
+  });
   const [counterPriceMap, setCounterPriceMap] = useState<Record<string, number>>({});
   const [damageFineInputs, setDamageFineInputs] = useState<Record<string, { amount: number; note: string }>>({});
   const [finePaymentMap, setFinePaymentMap] = useState<Record<string, PaymentMethod>>({});
   const [historyTab, setHistoryTab] = useState<'buying' | 'selling'>('buying');
+  const [checkoutRequest, setCheckoutRequest] = useState<PaymentCheckoutRequest | null>(null);
+  const [mediationTxId, setMediationTxId] = useState<string | null>(null);
+  const [mediationOpen, setMediationOpen] = useState(false);
+
   const [profileForm, setProfileForm] = useState({
     name: user?.name || '',
     regNo: user?.regNo || '',
@@ -116,18 +139,27 @@ export default function DashboardPage({
       myUploads.some((u) => u.id === tx.resourceId)
   );
 
-  // Real member leaderboard from logged-in/registered accounts (no fake demo users)
+  // Real member leaderboard from registered campus users
   const leaderboardMembers = (
-    registeredAccounts.length > 0
-      ? registeredAccounts
-      : [{ id: user.id, name: user.name, email: user.email, department: user.department, greenPoints: user.greenPoints }]
+    leaderboard.length > 0
+      ? leaderboard
+      : [
+          {
+            id: user.id,
+            name: user.name,
+            email: user.email,
+            department: user.department,
+            greenPoints: user.greenPoints,
+            verified: user.verified,
+          },
+        ]
   )
     .slice()
     .sort((a, b) => b.greenPoints - a.greenPoints);
 
-  const saveProfile = (e: React.FormEvent) => {
+  const saveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    const ok = updateAccountDetails(user.email, profileForm);
+    const ok = await updateAccountDetails(user.email, profileForm);
     if (ok) {
       setEditingProfile(false);
     }
@@ -212,7 +244,7 @@ export default function DashboardPage({
       </div>
 
       {editingProfile && (
-        <form onSubmit={saveProfile} className="glass-card rounded-2xl p-5 grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <form onSubmit={(e) => void saveProfile(e)} className="glass-card rounded-2xl p-5 grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <input
             required
             value={profileForm.name}
@@ -270,6 +302,180 @@ export default function DashboardPage({
         </form>
       )}
 
+      {/* Seller Payout & Settlement Account (Razorpay Route Onboarding) */}
+      <section className="glass-card rounded-3xl p-6 border border-teal-400/25 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-lg font-extrabold text-white flex items-center gap-2">
+              <Landmark className="w-5 h-5 text-teal-300" /> Seller Payout &amp; Settlement Account
+            </h2>
+            <p className="text-xs text-slate-400">
+              Connect your bank details so buyer payments link to your seller profile and transfer directly once Razorpay Route KYC is activated.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <span
+              className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                user.payoutAccount?.routeVerified
+                  ? 'bg-teal-500/20 border-teal-400/40 text-teal-200'
+                  : user.payoutAccount?.bankAccountLast4
+                  ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                  : 'bg-white/10 border-white/15 text-slate-300'
+              }`}
+            >
+              {user.payoutAccount?.routeVerified
+                ? 'Razorpay Route Verified'
+                : user.payoutAccount?.bankAccountLast4
+                ? `Saved · ${user.payoutAccount.status.replace(/_/g, ' ').toUpperCase()}`
+                : 'Not Connected Yet'}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setPayoutForm({
+                  legalName: user.payoutAccount?.legalName || user.name || '',
+                  bankAccountNumber: '',
+                  ifscCode: user.payoutAccount?.ifscCode || '',
+                  upiVpa: user.payoutAccount?.upiVpa || '',
+                  razorpayAccountId: user.payoutAccount?.razorpayAccountId || '',
+                });
+                setPayoutOpen(!payoutOpen);
+              }}
+              className="px-3.5 py-2 rounded-xl gradient-btn text-xs font-bold text-white"
+            >
+              {payoutOpen
+                ? 'Close Form'
+                : user.payoutAccount?.bankAccountLast4
+                ? 'Update Payout Details'
+                : 'Connect Bank / Payout'}
+            </button>
+          </div>
+        </div>
+
+        {user.payoutAccount?.bankAccountLast4 && (
+          <div className="p-3.5 rounded-2xl bg-[#0A081C] border border-white/10 text-xs space-y-1.5">
+            <div className="flex flex-wrap items-center gap-4 font-mono-num text-slate-200">
+              <span>
+                Holder: <strong className="text-white">{user.payoutAccount.legalName}</strong>
+              </span>
+              <span>
+                Account: <strong className="text-teal-300">••••{user.payoutAccount.bankAccountLast4}</strong>
+              </span>
+              <span>
+                IFSC: <strong className="text-purple-200">{user.payoutAccount.ifscCode}</strong>
+              </span>
+              {user.payoutAccount.upiVpa && (
+                <span>
+                  Seller UPI: <strong className="text-cyan-300">{user.payoutAccount.upiVpa}</strong>
+                </span>
+              )}
+              {user.payoutAccount.razorpayAccountId && (
+                <span className="inline-flex items-center gap-1 text-teal-300">
+                  <BadgeCheck className="w-3.5 h-3.5" /> Route ID: {user.payoutAccount.razorpayAccountId}
+                </span>
+              )}
+            </div>
+            {user.payoutAccount.statusNote && (
+              <p className="text-[11px] text-slate-400 flex items-start gap-1.5">
+                <Info className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+                <span>{user.payoutAccount.statusNote}</span>
+              </p>
+            )}
+          </div>
+        )}
+
+        {payoutOpen && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (payoutSaving) return;
+              setPayoutSaving(true);
+              const res = await saveSellerPayoutAccount({
+                legalName: payoutForm.legalName,
+                bankAccountNumber: payoutForm.bankAccountNumber.trim() || undefined,
+                ifscCode: payoutForm.ifscCode,
+                upiVpa: payoutForm.upiVpa.trim() || undefined,
+                razorpayAccountId: payoutForm.razorpayAccountId.trim() || undefined,
+              });
+              setPayoutSaving(false);
+              if (res.ok) {
+                setPayoutOpen(false);
+              }
+            }}
+            className="p-4 rounded-2xl bg-[#0A081C] border border-teal-400/25 space-y-3 text-xs"
+          >
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div>
+                <label className="text-[11px] text-slate-400 block mb-1">Account Holder Legal Name</label>
+                <input
+                  required
+                  value={payoutForm.legalName}
+                  onChange={(e) => setPayoutForm({ ...payoutForm, legalName: e.target.value })}
+                  placeholder="Exact name on bank account"
+                  className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-slate-400 block mb-1">
+                  Bank Account Number {user.payoutAccount?.bankAccountLast4 ? `(saved ••••${user.payoutAccount.bankAccountLast4})` : '(9–18 digits)'}
+                </label>
+                <input
+                  required={!user.payoutAccount?.bankAccountLast4}
+                  type="password"
+                  autoComplete="off"
+                  value={payoutForm.bankAccountNumber}
+                  onChange={(e) => setPayoutForm({ ...payoutForm, bankAccountNumber: e.target.value })}
+                  placeholder={user.payoutAccount?.bankAccountLast4 ? 'Leave blank to keep existing' : 'Enter bank account number'}
+                  className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-slate-400 block mb-1">Bank IFSC Code</label>
+                <input
+                  required
+                  value={payoutForm.ifscCode}
+                  onChange={(e) => setPayoutForm({ ...payoutForm, ifscCode: e.target.value.toUpperCase() })}
+                  placeholder="e.g. SBIN0001234"
+                  className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white font-mono-num uppercase"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-slate-400 block mb-1">Your Personal UPI ID (Optional)</label>
+                <input
+                  value={payoutForm.upiVpa}
+                  onChange={(e) => setPayoutForm({ ...payoutForm, upiVpa: e.target.value })}
+                  placeholder="e.g. student@okicici"
+                  className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white font-mono-num"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="text-[11px] text-slate-400 block mb-1">
+                  Existing Razorpay Route Linked Account ID (Optional, e.g. acc_...)
+                </label>
+                <input
+                  value={payoutForm.razorpayAccountId}
+                  onChange={(e) => setPayoutForm({ ...payoutForm, razorpayAccountId: e.target.value })}
+                  placeholder="Leave blank to auto-request Route Linked Account when Route is enabled"
+                  className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white font-mono-num"
+                />
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <p className="text-[11px] text-slate-400">
+                Full account numbers are never stored in browser storage or shown to buyers (only masked last-4 digits are displayed).
+              </p>
+              <button
+                type="submit"
+                disabled={payoutSaving}
+                className="px-5 py-2.5 rounded-xl gradient-btn text-white font-bold disabled:opacity-60"
+              >
+                {payoutSaving ? 'Verifying & Saving...' : 'Save & Verify Payout Account'}
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+
       {/* Buying & Selling History for Every User */}
       <section className="glass-card-strong rounded-3xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -278,28 +484,40 @@ export default function DashboardPage({
               <History className="w-5 h-5 text-teal-300" /> My Buying &amp; Selling History
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Track every purchase, rental, sale, payment method, and contact buyers/sellers directly via Phone or WhatsApp.
+              Track every purchase, rental, sale, payment verification status, and settle return damage fines mutually.
             </p>
           </div>
-          <div className="flex gap-2 bg-white/5 p-1 rounded-xl">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setHistoryTab('buying')}
-              className={`px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition ${
-                historyTab === 'buying' ? 'gradient-btn text-white' : 'text-slate-300 hover:text-white'
-              }`}
+              onClick={() => {
+                setMediationTxId(null);
+                setMediationOpen(true);
+              }}
+              className="px-3.5 py-2 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/35 text-xs font-bold text-teal-200 flex items-center gap-1.5"
             >
-              <ShoppingBag className="w-3.5 h-3.5" /> Buying History ({buyingHistory.length})
+              <Scale className="w-3.5 h-3.5" /> Open Mediation Hub
             </button>
-            <button
-              type="button"
-              onClick={() => setHistoryTab('selling')}
-              className={`px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition ${
-                historyTab === 'selling' ? 'gradient-btn text-white' : 'text-slate-300 hover:text-white'
-              }`}
-            >
-              <Tag className="w-3.5 h-3.5" /> Selling History ({myUploads.length + sellingHistory.length})
-            </button>
+            <div className="flex gap-2 bg-white/5 p-1 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setHistoryTab('buying')}
+                className={`px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition ${
+                  historyTab === 'buying' ? 'gradient-btn text-white' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <ShoppingBag className="w-3.5 h-3.5" /> Buying History ({buyingHistory.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryTab('selling')}
+                className={`px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition ${
+                  historyTab === 'selling' ? 'gradient-btn text-white' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Tag className="w-3.5 h-3.5" /> Selling History ({myUploads.length + sellingHistory.length})
+              </button>
+            </div>
           </div>
         </div>
 
@@ -331,9 +549,11 @@ export default function DashboardPage({
                           </p>
                         )}
                         {tx.paymentMethod && (
-                          <p className="text-[11px] text-teal-300 mt-1 flex items-center gap-1 font-mono-num">
+                          <p className="text-[11px] text-teal-300 mt-1 flex flex-wrap items-center gap-1 font-mono-num">
                             <Wallet className="w-3 h-3" /> {tx.paymentMethod}
                             {tx.paymentReference ? ` · ${tx.paymentReference}` : ''}
+                            {tx.paymentStatus ? ` · [${tx.paymentStatus}]` : ''}
+                            {tx.settlementStatus ? ` · Settlement: ${tx.settlementStatus}` : ''}
                           </p>
                         )}
                       </div>
@@ -345,7 +565,7 @@ export default function DashboardPage({
                       </div>
                     </div>
 
-                    {/* Seller Phone & WhatsApp so Buyer can contact Seller */}
+                    {/* Seller Phone & WhatsApp + Mediation Hub */}
                     <div className="flex flex-wrap gap-2 pt-1">
                       {tx.sellerPhone && (
                         <a
@@ -367,6 +587,18 @@ export default function DashboardPage({
                         >
                           <MessageCircle className="w-3 h-3" /> WhatsApp Seller
                         </a>
+                      )}
+                      {(tx.type === 'Rent' || tx.type === 'Borrow') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMediationTxId(tx.id);
+                            setMediationOpen(true);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 font-bold flex items-center gap-1"
+                        >
+                          <Scale className="w-3 h-3" /> Mediation Hub
+                        </button>
                       )}
                       {matchedItem && (
                         <button
@@ -417,7 +649,16 @@ export default function DashboardPage({
                           </select>
                           <button
                             type="button"
-                            onClick={() => payDamageFine(tx.id, finePaymentMap[tx.id] || 'Google Pay (GPay)')}
+                            onClick={() =>
+                              setCheckoutRequest({
+                                actionType: 'Fine',
+                                resourceId: tx.resourceId,
+                                resourceName: `Damage Settlement: ${tx.resourceName}`,
+                                amountInr: tx.damageFineAmount || 0,
+                                paymentMethod: finePaymentMap[tx.id] || 'Google Pay (GPay)',
+                                fineTxId: tx.id,
+                              })
+                            }
                             className="px-3.5 py-1.5 rounded-lg gradient-btn text-white font-bold"
                           >
                             Pay Fine ₹{tx.damageFineAmount} to Owner
@@ -426,7 +667,7 @@ export default function DashboardPage({
                       </div>
                     )}
 
-                    {tx.type === 'Rent' && tx.damageFineStatus === 'Paid by Buyer' && (
+                    {(tx.type === 'Rent' || tx.type === 'Borrow') && tx.damageFineStatus === 'Paid by Buyer' && (
                       <p className="text-[11px] text-teal-300 font-mono-num">
                         Damage Fine Paid: ₹{tx.damageFineAmount} via {tx.damageFinePaymentMethod}
                       </p>
@@ -469,6 +710,7 @@ export default function DashboardPage({
                               {tx.paymentMethod && (
                                 <p className="text-[11px] text-teal-300 mt-0.5 font-mono-num">
                                   {tx.paymentMethod} {tx.paymentReference ? `(${tx.paymentReference})` : ''}
+                                  {tx.settlementStatus ? ` · Settlement: ${tx.settlementStatus}` : ''}
                                 </p>
                               )}
                             </div>
@@ -498,12 +740,24 @@ export default function DashboardPage({
                                 <MessageCircle className="w-3 h-3" /> WhatsApp Buyer
                               </a>
                             )}
+                            {(tx.type === 'Rent' || tx.type === 'Borrow') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMediationTxId(tx.id);
+                                  setMediationOpen(true);
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 font-bold flex items-center gap-1"
+                              >
+                                <Scale className="w-3 h-3" /> Mediation Hub
+                              </button>
+                            )}
                             {tx.type === 'Rent' ? (
                               <button
                                 type="button"
                                 onClick={() => {
-                                  updateResourceStatus(tx.resourceId, 'Available');
-                                  updateTransactionStatus(tx.id, 'Returned Clean to Owner', 'Returned');
+                                  void updateResourceStatus(tx.resourceId, 'Available');
+                                  void updateTransactionStatus(tx.id, 'Returned Clean to Owner', 'Returned');
                                 }}
                                 className="px-3 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 font-bold ml-auto"
                               >
@@ -513,8 +767,8 @@ export default function DashboardPage({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  updateResourceStatus(tx.resourceId, 'Sold');
-                                  updateTransactionStatus(tx.id, 'Sold & Handed Over');
+                                  void updateResourceStatus(tx.resourceId, 'Sold');
+                                  void updateTransactionStatus(tx.id, 'Sold & Handed Over');
                                 }}
                                 className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold ml-auto"
                               >
@@ -532,7 +786,7 @@ export default function DashboardPage({
                           {(tx.type === 'Rent' || tx.type === 'Borrow') && (
                             <div className="pt-2 border-t border-white/10 space-y-2">
                               <p className="text-[11px] text-slate-400">
-                                Contact the buyer directly to make deals &amp; settle return fines mutually — do not complain to the website or website creators.
+                                Contact the buyer directly or open Mediation Hub to settle return fines mutually — do not complain to the website or website creators.
                               </p>
                               {tx.damageFineStatus === 'Paid by Buyer' ? (
                                 <p className="text-teal-300 font-semibold font-mono-num">
@@ -546,7 +800,7 @@ export default function DashboardPage({
                                 <div className="flex flex-wrap items-center gap-2">
                                   <input
                                     type="number"
-                                    min={50}
+                                    min={1}
                                     value={damageFineInputs[tx.id]?.amount ?? 300}
                                     onChange={(e) =>
                                       setDamageFineInputs({
@@ -577,7 +831,7 @@ export default function DashboardPage({
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      chargeDamageFine(
+                                      void chargeDamageFine(
                                         tx.id,
                                         damageFineInputs[tx.id]?.amount ?? 300,
                                         damageFineInputs[tx.id]?.note || ''
@@ -604,7 +858,7 @@ export default function DashboardPage({
                     </p>
                     <div className="grid md:grid-cols-2 gap-3">
                       {myUploads.map((up) => (
-                        <div key={up.id} className="p-4 rounded-2xl bg-[#0A081C] border border-white/10 flex items-center justify-between gap-3 text-xs">
+                        <div key={up.id} className="p-4 rounded-2xl bg-[#0A081C] border border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
                           <div>
                             <p className="font-bold text-white text-sm">{up.name}</p>
                             <p className="text-slate-400 font-mono-num mt-0.5">
@@ -614,17 +868,33 @@ export default function DashboardPage({
                               </span>
                             </p>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => updateResourceStatus(up.id, up.status === 'Sold' ? 'Available' : 'Sold')}
-                            className={`px-3 py-1.5 rounded-lg font-bold shrink-0 ${
-                              up.status === 'Sold'
-                                ? 'bg-amber-500/20 text-amber-200'
-                                : 'bg-rose-500/20 text-rose-200'
-                            }`}
-                          >
-                            {up.status === 'Sold' ? 'Relist Available' : 'Mark Sold'}
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <Link
+                              to={`/upload?edit=${encodeURIComponent(up.id)}`}
+                              className="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/35 text-purple-200 font-bold flex items-center gap-1"
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </Link>
+                            <button
+                              type="button"
+                              onClick={() => void updateResourceStatus(up.id, up.status === 'Sold' ? 'Available' : 'Sold')}
+                              className={`px-3 py-1.5 rounded-lg font-bold ${
+                                up.status === 'Sold'
+                                  ? 'bg-amber-500/20 text-amber-200'
+                                  : 'bg-rose-500/20 text-rose-200'
+                              }`}
+                            >
+                              {up.status === 'Sold' ? 'Relist' : 'Mark Sold'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void deleteResource(up.id)}
+                              className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-500/25 text-rose-300"
+                              title="Delete listing"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -640,9 +910,11 @@ export default function DashboardPage({
       <section className="glass-card rounded-3xl p-6 border border-amber-400/25 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-extrabold text-amber-300 flex items-center gap-2">
-            <Handshake className="w-5 h-5" /> Price Negotiations &amp; Mutual Contacts ({negotiations.length})
+            <Handshake className="w-5 h-5" /> Price Negotiations &amp; Agreed Price Checkouts ({negotiations.length})
           </h2>
-          <span className="text-xs text-slate-400">Buyers &amp; Sellers can call, WhatsApp, accept, counter, or decline</span>
+          <span className="text-xs text-slate-400">
+            Private to Buyer &amp; Seller · Multi-round offers &amp; agreed-price checkout
+          </span>
         </div>
         {negotiations.length === 0 ? (
           <p className="text-xs text-slate-400">
@@ -650,117 +922,184 @@ export default function DashboardPage({
           </p>
         ) : (
           <div className="grid md:grid-cols-2 gap-3">
-            {negotiations.map((n) => (
-              <div key={n.id} className="p-4 rounded-2xl bg-[#0A081C] border border-white/10 space-y-2.5 text-xs">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <p className="font-bold text-white text-sm">{n.resourceName}</p>
-                    <p className="text-slate-400 mt-0.5">
-                      {n.buyerName} ({n.buyerDept}) ↔ {n.sellerName} ({n.sellerDept})
-                    </p>
+            {negotiations.map((n) => {
+              const isBuyer =
+                n.buyerId === user.id || n.buyerEmail?.toLowerCase() === user.email.toLowerCase();
+              const isSeller =
+                n.sellerId === user.id || n.sellerEmail?.toLowerCase() === user.email.toLowerCase();
+              const matchedRes = resources.find((r) => r.id === n.resourceId);
+
+              const canSellerRespond = isSeller && n.status === 'Pending' && !n.purchasedTxId;
+              const canBuyerRespond = isBuyer && n.status === 'Countered' && !n.purchasedTxId;
+              const canBuyerCheckout =
+                isBuyer && n.status === 'Accepted' && Boolean(n.agreedPrice) && !n.purchasedTxId;
+
+              return (
+                <div key={n.id} className="p-4 rounded-2xl bg-[#0A081C] border border-white/10 space-y-2.5 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-bold text-white text-sm">{n.resourceName}</p>
+                      <p className="text-slate-400 mt-0.5">
+                        Buyer: <strong className="text-slate-200">{n.buyerName}</strong> ({n.buyerDept}) ↔ Seller:{' '}
+                        <strong className="text-slate-200">{n.sellerName}</strong> ({n.sellerDept})
+                      </p>
+                    </div>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full font-bold shrink-0 ${
+                        n.status === 'Accepted'
+                          ? 'bg-teal-500/20 text-teal-300'
+                          : n.status === 'Declined'
+                          ? 'bg-rose-500/20 text-rose-300'
+                          : n.status === 'Countered'
+                          ? 'bg-purple-500/20 text-purple-200'
+                          : 'bg-amber-500/20 text-amber-200'
+                      }`}
+                    >
+                      {n.purchasedTxId ? 'Purchased' : n.status}
+                    </span>
                   </div>
-                  <span
-                    className={`px-2.5 py-0.5 rounded-full font-bold shrink-0 ${
-                      n.status === 'Accepted'
-                        ? 'bg-teal-500/20 text-teal-300'
-                        : n.status === 'Declined'
-                        ? 'bg-rose-500/20 text-rose-300'
-                        : n.status === 'Countered'
-                        ? 'bg-purple-500/20 text-purple-200'
-                        : 'bg-amber-500/20 text-amber-200'
-                    }`}
-                  >
-                    {n.status}
-                  </span>
-                </div>
-                <p className="text-slate-300 italic">&ldquo;{n.message}&rdquo;</p>
-                <div className="flex flex-wrap items-center gap-3 font-mono-num text-[11px]">
-                  <span className="text-slate-400">Listed: ₹{n.listedPrice}</span>
-                  <span className="text-amber-300 font-bold">Offered: ₹{n.offeredPrice}</span>
-                  {n.counterPrice && <span className="text-purple-300 font-bold">Counter: ₹{n.counterPrice}</span>}
-                </div>
+                  <p className="text-slate-300 italic">&ldquo;{n.message}&rdquo;</p>
+                  <div className="flex flex-wrap items-center gap-3 font-mono-num text-[11px]">
+                    <span className="text-slate-400">Original: ₹{n.listedPrice}</span>
+                    <span className="text-amber-300 font-bold">Buyer Offer: ₹{n.offeredPrice}</span>
+                    {n.counterPrice && <span className="text-purple-300 font-bold">Seller Counter: ₹{n.counterPrice}</span>}
+                    {n.agreedPrice && <span className="text-teal-300 font-bold">Agreed Price: ₹{n.agreedPrice}</span>}
+                  </div>
 
-                {/* Mutual Contact Buttons */}
-                <div className="flex flex-wrap gap-2 text-[11px] font-mono-num">
-                  {n.buyerPhone && (
-                    <a
-                      href={`tel:${n.buyerPhone.replace(/\s+/g, '')}`}
-                      className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-purple-500/25 text-purple-200 inline-flex items-center gap-1"
-                    >
-                      <Phone className="w-3 h-3" /> Buyer: {n.buyerPhone}
-                    </a>
+                  {/* Full Negotiation History */}
+                  {n.history && n.history.length > 0 && (
+                    <div className="space-y-1 max-h-28 overflow-y-auto p-2 rounded-xl bg-white/5 border border-white/10">
+                      {n.history.map((h) => (
+                        <div key={h.id} className="flex justify-between gap-2 text-[11px] text-slate-300">
+                          <span>
+                            <strong className="text-white">{h.actorName}</strong> ({h.actorRole}): {h.action}
+                            {h.price !== undefined ? ` ₹${h.price}` : ''}
+                            {h.message ? ` — "${h.message}"` : ''}
+                          </span>
+                          <span className="text-[10px] text-slate-500 font-mono-num shrink-0">{h.timestamp}</span>
+                        </div>
+                      ))}
+                    </div>
                   )}
-                  {(n.buyerWhatsapp || n.buyerPhone) && (
-                    <a
-                      href={formatWhatsAppLink(n.buyerWhatsapp || n.buyerPhone)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-200 inline-flex items-center gap-1"
-                    >
-                      <MessageCircle className="w-3 h-3" /> Buyer WA
-                    </a>
-                  )}
-                  {n.sellerPhone && (
-                    <a
-                      href={`tel:${n.sellerPhone.replace(/\s+/g, '')}`}
-                      className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-cyan-500/25 text-cyan-200 inline-flex items-center gap-1"
-                    >
-                      <Phone className="w-3 h-3" /> Seller: {n.sellerPhone}
-                    </a>
-                  )}
-                  {(n.sellerWhatsapp || n.sellerPhone) && (
-                    <a
-                      href={formatWhatsAppLink(n.sellerWhatsapp || n.sellerPhone)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-200 inline-flex items-center gap-1"
-                    >
-                      <MessageCircle className="w-3 h-3" /> Seller WA
-                    </a>
-                  )}
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => respondNegotiation(n.id, 'Accepted')}
-                    className="px-3 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 font-bold"
-                  >
-                    Accept
-                  </button>
-                  <input
-                    type="number"
-                    min={1}
-                    placeholder="Counter ₹"
-                    value={counterPriceMap[n.id] ?? ''}
-                    onChange={(e) =>
-                      setCounterPriceMap({ ...counterPriceMap, [n.id]: Number(e.target.value) })
-                    }
-                    className="w-24 px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/15 text-white font-mono-num"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      respondNegotiation(
-                        n.id,
-                        'Countered',
-                        counterPriceMap[n.id] || Math.round((n.listedPrice + n.offeredPrice) / 2)
-                      )
-                    }
-                    className="px-3 py-1.5 rounded-lg bg-purple-500/25 hover:bg-purple-500/40 text-purple-100 font-bold"
-                  >
-                    Counter
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => respondNegotiation(n.id, 'Declined')}
-                    className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold"
-                  >
-                    Decline
-                  </button>
+                  {/* Mutual Contact Buttons */}
+                  <div className="flex flex-wrap gap-2 text-[11px] font-mono-num">
+                    {n.buyerPhone && (
+                      <a
+                        href={`tel:${n.buyerPhone.replace(/\s+/g, '')}`}
+                        className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-purple-500/25 text-purple-200 inline-flex items-center gap-1"
+                      >
+                        <Phone className="w-3 h-3" /> Buyer: {n.buyerPhone}
+                      </a>
+                    )}
+                    {(n.buyerWhatsapp || n.buyerPhone) && (
+                      <a
+                        href={formatWhatsAppLink(n.buyerWhatsapp || n.buyerPhone)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-200 inline-flex items-center gap-1"
+                      >
+                        <MessageCircle className="w-3 h-3" /> Buyer WA
+                      </a>
+                    )}
+                    {n.sellerPhone && (
+                      <a
+                        href={`tel:${n.sellerPhone.replace(/\s+/g, '')}`}
+                        className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-cyan-500/25 text-cyan-200 inline-flex items-center gap-1"
+                      >
+                        <Phone className="w-3 h-3" /> Seller: {n.sellerPhone}
+                      </a>
+                    )}
+                    {(n.sellerWhatsapp || n.sellerPhone) && (
+                      <a
+                        href={formatWhatsAppLink(n.sellerWhatsapp || n.sellerPhone)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-200 inline-flex items-center gap-1"
+                      >
+                        <MessageCircle className="w-3 h-3" /> Seller WA
+                      </a>
+                    )}
+                  </div>
+
+                  {/* Role-aware Action Controls */}
+                  {(canSellerRespond || canBuyerRespond) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => void respondNegotiation(n.id, 'Accepted')}
+                        className="px-3 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 font-bold"
+                      >
+                        {canBuyerRespond ? `Accept Counter ₹${n.counterPrice}` : `Accept Offer ₹${n.offeredPrice}`}
+                      </button>
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder={canBuyerRespond ? 'New offer ₹' : 'Counter ₹'}
+                        value={counterPriceMap[n.id] ?? ''}
+                        onChange={(e) =>
+                          setCounterPriceMap({ ...counterPriceMap, [n.id]: Number(e.target.value) })
+                        }
+                        className="w-24 px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/15 text-white font-mono-num"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const val =
+                            counterPriceMap[n.id] || Math.round((n.listedPrice + n.offeredPrice) / 2);
+                          if (!val || val <= 0) {
+                            showToast('Enter a positive price in ₹.', 'error');
+                            return;
+                          }
+                          void respondNegotiation(n.id, 'Countered', val);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-purple-500/25 hover:bg-purple-500/40 text-purple-100 font-bold"
+                      >
+                        {canBuyerRespond ? 'Counter Back' : 'Counter-Offer'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void respondNegotiation(n.id, 'Declined')}
+                        className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold"
+                      >
+                        Decline
+                      </button>
+                    </div>
+                  )}
+
+                  {canBuyerCheckout && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCheckoutRequest({
+                          actionType: matchedRes?.action === 'Rent' ? 'Rent' : 'Purchase',
+                          resourceId: n.resourceId,
+                          resourceName: n.resourceName,
+                          sellerName: n.sellerName,
+                          sellerDepartment: n.sellerDept,
+                          sellerRouteVerified: matchedRes?.sellerRouteVerified,
+                          listedPriceInr: n.listedPrice,
+                          amountInr: n.agreedPrice!,
+                          paymentMethod: 'Google Pay (GPay)',
+                          negotiationId: n.id,
+                          buyerPhone: user.phone || n.buyerPhone || '',
+                          buyerWhatsapp: user.whatsapp || n.buyerWhatsapp || user.phone || '',
+                        })
+                      }
+                      className="w-full py-2.5 rounded-xl gradient-btn text-white font-bold"
+                    >
+                      Buy Now at Agreed Price ₹{n.agreedPrice!.toLocaleString('en-IN')}
+                    </button>
+                  )}
+
+                  {n.purchasedTxId && (
+                    <p className="text-[11px] text-teal-300 font-semibold">
+                      Purchased at agreed price ₹{n.agreedPrice} (Tx: {n.purchasedTxId})
+                    </p>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -908,6 +1247,37 @@ export default function DashboardPage({
           </div>
         </div>
       </div>
+
+      {/* Mediation Hub Modal */}
+      {mediationOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-5xl relative my-8">
+            <button
+              type="button"
+              onClick={() => setMediationOpen(false)}
+              className="absolute top-4 right-4 z-10 p-2 rounded-full bg-black/70 text-white hover:bg-purple-600 transition"
+              aria-label="Close Mediation Hub"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <MediationHub
+              initialTransactionId={mediationTxId}
+              onPayAgreedFine={(req) => {
+                setMediationOpen(false);
+                setCheckoutRequest(req);
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Checkout Modal for Agreed Negotiations & Return Damage Fines */}
+      <PaymentCheckoutModal
+        request={checkoutRequest}
+        onClose={() => setCheckoutRequest(null)}
+        onSuccess={() => setCheckoutRequest(null)}
+      />
     </div>
   );
 }
+

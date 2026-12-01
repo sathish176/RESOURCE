@@ -56,14 +56,14 @@ export function DepartmentHubDetail({
   const { code } = useParams();
   const decoded = decodeURIComponent(code || 'CSE');
   const dept = DEPARTMENTS.find((d) => d.code === decoded) || DEPARTMENTS[0];
-  const { resources, requests, posts, registeredAccounts, showToast } = useApp();
+  const { resources, requests, posts, leaderboard, showToast } = useApp();
 
   const deptResources = resources.filter((r) => r.department === dept.code);
   const deptRequests = requests.filter((r) => r.department === dept.code);
   const deptPacks = STARTER_PACKS.filter((p) => p.department === dept.code);
   const deptPosts = posts.filter((p) => p.department === dept.code || p.channel === 'Campus-Wide');
-  const deptMembers = registeredAccounts.filter((m) => m.department === dept.code);
-  const shownMembers = (deptMembers.length > 0 ? deptMembers : registeredAccounts)
+  const deptMembers = leaderboard.filter((m) => m.department === dept.code);
+  const shownMembers = (deptMembers.length > 0 ? deptMembers : leaderboard)
     .slice()
     .sort((a, b) => b.greenPoints - a.greenPoints)
     .slice(0, 4);
