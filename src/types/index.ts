@@ -48,9 +48,11 @@ export type SellerPayoutStatus =
 
 export interface SellerPayoutAccount {
   legalName: string;
-  bankAccountLast4: string;
-  ifscCode: string;
+  bankAccountLast4?: string;
+  ifscCode?: string;
   upiVpa?: string;
+  paymentQrImage?: string;
+  qrUpdatedAt?: string;
   razorpayAccountId?: string;
   status: SellerPayoutStatus;
   routeVerified: boolean;
@@ -126,6 +128,9 @@ export interface ResourceItem {
   verified: boolean;
   sellerRouteVerified?: boolean;
   sellerPayoutConfigured?: boolean;
+  sellerPaymentQr?: string;
+  sellerUpiId?: string;
+  sellerQrConfigured?: boolean;
   status: ResourceStatus;
   views: number;
   createdAt: string;
@@ -229,16 +234,23 @@ export interface CommunityPost {
 export type PaymentGatewayStatus =
   | 'Created'
   | 'Pending'
+  | 'Pending Verification'
   | 'Paid'
   | 'Failed'
   | 'Cancelled'
   | 'Timed Out'
   | 'Campus Handover';
 
-export type SettlementMode = 'razorpay_route_transfer' | 'marketplace_escrow' | 'campus_handover';
+export type SettlementMode =
+  | 'seller_qr_direct'
+  | 'razorpay_route_transfer'
+  | 'marketplace_escrow'
+  | 'campus_handover';
 
 export type SettlementStatus =
   | 'Pending'
+  | 'Awaiting Seller Confirmation'
+  | 'Confirmed by Seller'
   | 'Transfer Initiated'
   | 'Settled to Seller'
   | 'Awaiting Seller KYC'
@@ -246,9 +258,15 @@ export type SettlementStatus =
 
 export interface PaymentOrder {
   id: string;
-  gateway: 'razorpay' | 'campus_handover';
+  gateway: 'seller_qr' | 'razorpay' | 'campus_handover';
   gatewayOrderId?: string;
   gatewayPaymentId?: string;
+  sellerQrImage?: string;
+  sellerUpiId?: string;
+  upiTransactionRef?: string;
+  paymentProofImage?: string;
+  qrConfirmedBySeller?: boolean;
+  qrConfirmedAt?: string;
   actionType: 'Purchase' | 'Rent' | 'Fine';
   resourceId: string;
   resourceName: string;
@@ -305,6 +323,7 @@ export interface CampusTransaction {
   sellerWhatsapp?: string;
   paymentMethod?: PaymentMethod;
   paymentReference?: string;
+  paymentProofImage?: string;
   paymentOrderId?: string;
   paymentStatus?: PaymentGatewayStatus;
   settlementSellerId?: string;
@@ -490,9 +509,12 @@ export interface PaymentCheckoutRequest {
   resourceId: string;
   resourceName: string;
   sellerName?: string;
+  sellerEmail?: string;
   sellerDepartment?: DepartmentCode;
   sellerRouteVerified?: boolean;
   sellerPayoutConfigured?: boolean;
+  sellerPaymentQr?: string;
+  sellerUpiId?: string;
   listedPriceInr?: number;
   amountInr: number;
   paymentMethod: PaymentMethod;
@@ -508,8 +530,9 @@ export interface PaymentCheckoutRequest {
 export interface SellerPayoutInput {
   legalName: string;
   bankAccountNumber?: string;
-  ifscCode: string;
+  ifscCode?: string;
   upiVpa?: string;
+  paymentQrImage?: string;
   razorpayAccountId?: string;
 }
 

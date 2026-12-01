@@ -19,6 +19,7 @@ import {
   Loader2,
   ScanEye,
   Box,
+  QrCode,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { DEPARTMENTS, ASSETS, calculateRecommendedPrice, formatWhatsAppLink } from '../data/mockData';
@@ -83,6 +84,7 @@ export function UploadResourcePage() {
   const [submitting, setSubmitting] = useState(false);
   const [uploadedPhotos, setUploadedPhotos] = useState<string[]>([]);
   const [uploadedVideos, setUploadedVideos] = useState<string[]>([]);
+  const [sellerPaymentQr, setSellerPaymentQr] = useState<string>('');
   const [recognizingImage, setRecognizingImage] = useState(false);
   const [aiRecognition, setAiRecognition] = useState<AiImageRecognitionResult | null>(null);
   const [aiRecognitionError, setAiRecognitionError] = useState('');
@@ -257,6 +259,7 @@ export function UploadResourcePage() {
       availabilityWindow: form.availabilityWindow,
       deposit: form.deposit,
       exchangeFor: form.exchangeFor,
+      sellerPaymentQr: sellerPaymentQr || undefined,
     });
     setSubmitting(false);
 
@@ -264,6 +267,7 @@ export function UploadResourcePage() {
       setEditingId(undefined);
       setUploadedPhotos([]);
       setUploadedVideos([]);
+      setSellerPaymentQr('');
       setForm((f) => ({ ...f, name: '', description: '', imageUrl: '', secondImageUrl: '', videoUrl: '' }));
     }
   };
@@ -272,6 +276,7 @@ export function UploadResourcePage() {
     setEditingId(r.id);
     setUploadedPhotos(r.images || []);
     setUploadedVideos(r.videos || []);
+    setSellerPaymentQr(r.sellerPaymentQr || '');
     setForm({
       name: r.name,
       description: r.description,
@@ -756,14 +761,65 @@ export function UploadResourcePage() {
               </div>
             </div>
 
-            {(form.action === 'Sell' || form.action === 'Rent') && !user?.payoutAccount?.bankAccountLast4 && (
-              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-100 flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  Tip: Connect your Seller Bank / Payout Account in your Dashboard to verify payouts and prepare for Razorpay Route transfers.
-                </span>
-                <Link to="/dashboard" className="font-bold text-teal-300 underline shrink-0">
-                  Set Up Payout →
-                </Link>
+            {(form.action === 'Sell' || form.action === 'Rent') && (
+              <div className="p-3.5 rounded-2xl bg-teal-500/10 border border-teal-400/35 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-teal-200 flex items-center gap-1.5">
+                    <QrCode className="w-4 h-4 text-teal-300" /> Seller Payment QR Code (Buyers Scan &amp; Pay You)
+                  </span>
+                  <Link to="/dashboard" className="text-[11px] text-purple-200 underline">
+                    Manage in Dashboard →
+                  </Link>
+                </div>
+                <p className="text-[11px] text-slate-300">
+                  Upload your GPay, PhonePe, Paytm, or Bank UPI QR screenshot so buyers can scan and pay you directly.
+                </p>
+                <div className="flex flex-wrap items-center gap-3">
+                  {(sellerPaymentQr || user?.payoutAccount?.paymentQrImage) && (
+                    <div className="relative w-16 h-16 rounded-xl bg-white p-1 border border-teal-400/50 shrink-0">
+                      <img
+                        src={sellerPaymentQr || user?.payoutAccount?.paymentQrImage}
+                        alt="Seller Payment QR"
+                        className="w-full h-full object-contain"
+                      />
+                      {sellerPaymentQr && (
+                        <button
+                          type="button"
+                          onClick={() => setSellerPaymentQr('')}
+                          className="absolute -top-1.5 -right-1.5 p-0.5 rounded-full bg-rose-600 text-white"
+                          aria-label="Remove listing QR"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <label className="cursor-pointer px-3.5 py-2.5 rounded-xl bg-[#0A081C] hover:bg-teal-500/20 border border-dashed border-teal-400/45 text-teal-100 font-bold inline-flex items-center gap-1.5 transition">
+                    <QrCode className="w-4 h-4 text-teal-300" />
+                    {sellerPaymentQr
+                      ? 'Replace Listing QR Code'
+                      : user?.payoutAccount?.paymentQrImage
+                      ? 'Profile QR Active · Upload Custom QR'
+                      : 'Upload Payment QR Screenshot'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        try {
+                          const dataUrl = await compressImageToDataUrl(file);
+                          setSellerPaymentQr(dataUrl);
+                          showToast('Payment QR Code attached to this listing!');
+                        } catch {
+                          showToast('Could not read QR image.', 'error');
+                        }
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
               </div>
             )}
 

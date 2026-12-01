@@ -22,6 +22,10 @@ import {
   Landmark,
   BadgeCheck,
   Info,
+  QrCode,
+  Upload,
+  CheckCircle2,
+  XCircle,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { DEPARTMENTS, formatWhatsAppLink, getCreatorByEmail } from '../data/mockData';
@@ -50,6 +54,8 @@ export default function DashboardPage({
     chargeDamageFine,
     updateAccountDetails,
     saveSellerPayoutAccount,
+    saveSellerPaymentQr,
+    confirmQrPayment,
     notifications,
     crossDepartmentMatches,
     recommendedForMyDept,
@@ -62,6 +68,10 @@ export default function DashboardPage({
   const [editingProfile, setEditingProfile] = useState(params.get('edit') === '1');
   const [payoutOpen, setPayoutOpen] = useState(false);
   const [payoutSaving, setPayoutSaving] = useState(false);
+  const [qrSaving, setQrSaving] = useState(false);
+  const [qrPreview, setQrPreview] = useState(user?.payoutAccount?.paymentQrImage || '');
+  const [qrUpiInput, setQrUpiInput] = useState(user?.payoutAccount?.upiVpa || '');
+  const [confirmingOrderId, setConfirmingOrderId] = useState<string | null>(null);
   const [payoutForm, setPayoutForm] = useState({
     legalName: user?.payoutAccount?.legalName || user?.name || '',
     bankAccountNumber: '',
@@ -88,6 +98,13 @@ export default function DashboardPage({
   });
 
   useEffect(() => {
+    if (user?.payoutAccount) {
+      setQrPreview(user.payoutAccount.paymentQrImage || '');
+      setQrUpiInput(user.payoutAccount.upiVpa || '');
+    }
+  }, [user?.payoutAccount?.paymentQrImage, user?.payoutAccount?.upiVpa]);
+
+  useEffect(() => {
     if (params.get('edit') === '1' && user) {
       setProfileForm({
         name: user.name,
@@ -101,6 +118,33 @@ export default function DashboardPage({
       setEditingProfile(true);
     }
   }, [params, user]);
+
+  const handleQrFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 720;
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          setQrPreview(String(reader.result));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        setQrPreview(canvas.toDataURL('image/png'));
+      };
+      img.onerror = () => setQrPreview(String(reader.result));
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
 
   if (!user) {
     return (
@@ -302,32 +346,30 @@ export default function DashboardPage({
         </form>
       )}
 
-      {/* Seller Payout & Settlement Account (Razorpay Route Onboarding) */}
+      {/* Seller Payment QR Code & Optional Bank Payout Profile */}
       <section className="glass-card rounded-3xl p-6 border border-teal-400/25 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-lg font-extrabold text-white flex items-center gap-2">
-              <Landmark className="w-5 h-5 text-teal-300" /> Seller Payout &amp; Settlement Account
+              <QrCode className="w-5 h-5 text-teal-300" /> Seller Payment QR Code &amp; Payout Profile
             </h2>
             <p className="text-xs text-slate-400">
-              Connect your bank details so buyer payments link to your seller profile and transfer directly once Razorpay Route KYC is activated.
+              Upload your GPay, PhonePe, Paytm, or Bank UPI QR screenshot so buyers can scan your QR code and pay you directly.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span
               className={`px-3 py-1 rounded-full text-xs font-bold border ${
-                user.payoutAccount?.routeVerified
+                user.payoutAccount?.paymentQrImage || user.payoutAccount?.upiVpa
                   ? 'bg-teal-500/20 border-teal-400/40 text-teal-200'
-                  : user.payoutAccount?.bankAccountLast4
-                  ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
                   : 'bg-white/10 border-white/15 text-slate-300'
               }`}
             >
-              {user.payoutAccount?.routeVerified
-                ? 'Razorpay Route Verified'
-                : user.payoutAccount?.bankAccountLast4
-                ? `Saved · ${user.payoutAccount.status.replace(/_/g, ' ').toUpperCase()}`
-                : 'Not Connected Yet'}
+              {user.payoutAccount?.paymentQrImage
+                ? 'Seller QR Code Active'
+                : user.payoutAccount?.upiVpa
+                ? 'UPI QR Active'
+                : 'No QR Uploaded Yet'}
             </span>
             <button
               type="button"
@@ -341,14 +383,80 @@ export default function DashboardPage({
                 });
                 setPayoutOpen(!payoutOpen);
               }}
-              className="px-3.5 py-2 rounded-xl gradient-btn text-xs font-bold text-white"
+              className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-purple-200 flex items-center gap-1"
             >
-              {payoutOpen
-                ? 'Close Form'
-                : user.payoutAccount?.bankAccountLast4
-                ? 'Update Payout Details'
-                : 'Connect Bank / Payout'}
+              <Landmark className="w-3.5 h-3.5" />
+              {payoutOpen ? 'Hide Bank KYC' : 'Optional Bank / Route KYC'}
             </button>
+          </div>
+        </div>
+
+        {/* Direct Seller QR Upload Box */}
+        <div className="p-4 rounded-2xl bg-[#0A081C] border border-teal-400/25 flex flex-col sm:flex-row items-start sm:items-center gap-4 text-xs">
+          <div className="w-32 h-32 rounded-2xl bg-white p-2 flex items-center justify-center shrink-0 border border-teal-400/40 overflow-hidden">
+            {qrPreview ? (
+              <img src={qrPreview} alt="Your Payment QR Code" className="w-full h-full object-contain" />
+            ) : (
+              <div className="text-center text-slate-500 space-y-1">
+                <QrCode className="w-8 h-8 mx-auto text-slate-400" />
+                <p className="text-[10px] font-semibold">No QR Image</p>
+              </div>
+            )}
+          </div>
+
+          <div className="flex-1 space-y-2.5 w-full">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="cursor-pointer px-4 py-2 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-teal-100 font-bold inline-flex items-center gap-1.5">
+                <Upload className="w-3.5 h-3.5" />
+                {qrPreview ? 'Change QR Image' : 'Upload Payment QR Screenshot'}
+                <input type="file" accept="image/*" onChange={handleQrFileSelect} className="hidden" />
+              </label>
+              {user.payoutAccount?.paymentQrImage && (
+                <button
+                  type="button"
+                  disabled={qrSaving}
+                  onClick={async () => {
+                    setQrSaving(true);
+                    const res = await saveSellerPaymentQr({ clearQr: true, upiVpa: qrUpiInput.trim() });
+                    setQrSaving(false);
+                    if (res.ok) setQrPreview('');
+                  }}
+                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 font-semibold"
+                >
+                  Remove QR
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                value={qrUpiInput}
+                onChange={(e) => setQrUpiInput(e.target.value)}
+                placeholder="Optional UPI ID (e.g. yourname@okicici)"
+                className="flex-1 px-3 py-2 rounded-xl bg-white/5 border border-white/15 text-white font-mono-num"
+              />
+              <button
+                type="button"
+                disabled={qrSaving || (!qrPreview && !qrUpiInput.trim())}
+                onClick={async () => {
+                  setQrSaving(true);
+                  await saveSellerPaymentQr({
+                    paymentQrImage: qrPreview || undefined,
+                    upiVpa: qrUpiInput.trim() || undefined,
+                    legalName: user.name,
+                  });
+                  setQrSaving(false);
+                }}
+                className="px-5 py-2 rounded-xl gradient-btn text-white font-bold disabled:opacity-50"
+              >
+                {qrSaving ? 'Saving QR...' : 'Save Payment QR'}
+              </button>
+            </div>
+            {user.payoutAccount?.qrUpdatedAt && (
+              <p className="text-[11px] text-teal-300 font-mono-num">
+                Active since {user.payoutAccount.qrUpdatedAt} · Shown automatically when buyers pay for your listings
+              </p>
+            )}
           </div>
         </div>
 
@@ -361,12 +469,9 @@ export default function DashboardPage({
               <span>
                 Account: <strong className="text-teal-300">••••{user.payoutAccount.bankAccountLast4}</strong>
               </span>
-              <span>
-                IFSC: <strong className="text-purple-200">{user.payoutAccount.ifscCode}</strong>
-              </span>
-              {user.payoutAccount.upiVpa && (
+              {user.payoutAccount.ifscCode && (
                 <span>
-                  Seller UPI: <strong className="text-cyan-300">{user.payoutAccount.upiVpa}</strong>
+                  IFSC: <strong className="text-purple-200">{user.payoutAccount.ifscCode}</strong>
                 </span>
               )}
               {user.payoutAccount.razorpayAccountId && (
@@ -395,6 +500,7 @@ export default function DashboardPage({
                 bankAccountNumber: payoutForm.bankAccountNumber.trim() || undefined,
                 ifscCode: payoutForm.ifscCode,
                 upiVpa: payoutForm.upiVpa.trim() || undefined,
+                paymentQrImage: qrPreview || undefined,
                 razorpayAccountId: payoutForm.razorpayAccountId.trim() || undefined,
               });
               setPayoutSaving(false);
@@ -417,10 +523,9 @@ export default function DashboardPage({
               </div>
               <div>
                 <label className="text-[11px] text-slate-400 block mb-1">
-                  Bank Account Number {user.payoutAccount?.bankAccountLast4 ? `(saved ••••${user.payoutAccount.bankAccountLast4})` : '(9–18 digits)'}
+                  Bank Account Number {user.payoutAccount?.bankAccountLast4 ? `(saved ••••${user.payoutAccount.bankAccountLast4})` : '(Optional)'}
                 </label>
                 <input
-                  required={!user.payoutAccount?.bankAccountLast4}
                   type="password"
                   autoComplete="off"
                   value={payoutForm.bankAccountNumber}
@@ -430,9 +535,8 @@ export default function DashboardPage({
                 />
               </div>
               <div>
-                <label className="text-[11px] text-slate-400 block mb-1">Bank IFSC Code</label>
+                <label className="text-[11px] text-slate-400 block mb-1">Bank IFSC Code (Optional)</label>
                 <input
-                  required
                   value={payoutForm.ifscCode}
                   onChange={(e) => setPayoutForm({ ...payoutForm, ifscCode: e.target.value.toUpperCase() })}
                   placeholder="e.g. SBIN0001234"
@@ -440,7 +544,7 @@ export default function DashboardPage({
                 />
               </div>
               <div>
-                <label className="text-[11px] text-slate-400 block mb-1">Your Personal UPI ID (Optional)</label>
+                <label className="text-[11px] text-slate-400 block mb-1">Personal UPI ID (Optional)</label>
                 <input
                   value={payoutForm.upiVpa}
                   onChange={(e) => setPayoutForm({ ...payoutForm, upiVpa: e.target.value })}
@@ -455,21 +559,21 @@ export default function DashboardPage({
                 <input
                   value={payoutForm.razorpayAccountId}
                   onChange={(e) => setPayoutForm({ ...payoutForm, razorpayAccountId: e.target.value })}
-                  placeholder="Leave blank to auto-request Route Linked Account when Route is enabled"
+                  placeholder="Optional for Razorpay Route KYC"
                   className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white font-mono-num"
                 />
               </div>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <p className="text-[11px] text-slate-400">
-                Full account numbers are never stored in browser storage or shown to buyers (only masked last-4 digits are displayed).
+                Full account numbers are never stored in browser storage or shown to buyers.
               </p>
               <button
                 type="submit"
                 disabled={payoutSaving}
                 className="px-5 py-2.5 rounded-xl gradient-btn text-white font-bold disabled:opacity-60"
               >
-                {payoutSaving ? 'Verifying & Saving...' : 'Save & Verify Payout Account'}
+                {payoutSaving ? 'Verifying & Saving...' : 'Save Bank / Route Profile'}
               </button>
             </div>
           </form>
@@ -654,6 +758,11 @@ export default function DashboardPage({
                                 actionType: 'Fine',
                                 resourceId: tx.resourceId,
                                 resourceName: `Damage Settlement: ${tx.resourceName}`,
+                                sellerName: tx.sellerName || tx.counterpartName,
+                                sellerEmail: tx.sellerEmail,
+                                sellerDepartment: tx.fromDept,
+                                sellerPaymentQr: matchedItem?.sellerPaymentQr,
+                                sellerUpiId: matchedItem?.sellerUpiId,
                                 amountInr: tx.damageFineAmount || 0,
                                 paymentMethod: finePaymentMap[tx.id] || 'Google Pay (GPay)',
                                 fineTxId: tx.id,
@@ -707,9 +816,10 @@ export default function DashboardPage({
                                   Mutual Terms: &ldquo;{tx.note}&rdquo;
                                 </p>
                               )}
-                              {tx.paymentMethod && (
+                               {tx.paymentMethod && (
                                 <p className="text-[11px] text-teal-300 mt-0.5 font-mono-num">
                                   {tx.paymentMethod} {tx.paymentReference ? `(${tx.paymentReference})` : ''}
+                                  {tx.paymentStatus ? ` · [${tx.paymentStatus}]` : ''}
                                   {tx.settlementStatus ? ` · Settlement: ${tx.settlementStatus}` : ''}
                                 </p>
                               )}
@@ -718,6 +828,69 @@ export default function DashboardPage({
                               {tx.amount > 0 ? `₹${tx.amount}` : 'FREE'}
                             </span>
                           </div>
+
+                          {/* Seller QR Receipt Confirmation Box */}
+                          {tx.paymentStatus === 'Pending Verification' && tx.paymentOrderId && (
+                            <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-400/40 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="font-bold text-amber-200 flex items-center gap-1.5">
+                                  <QrCode className="w-4 h-4 shrink-0" />
+                                  QR Payment Proof Submitted · Check Your UPI App for ₹{tx.amount}
+                                </p>
+                                {tx.paymentReference && (
+                                  <span className="font-mono-num px-2 py-0.5 rounded bg-black/40 text-teal-200">
+                                    UTR: {tx.paymentReference}
+                                  </span>
+                                )}
+                              </div>
+                              {tx.paymentProofImage && (
+                                <a
+                                  href={tx.paymentProofImage}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-2 text-[11px] text-teal-200 underline"
+                                >
+                                  <img
+                                    src={tx.paymentProofImage}
+                                    alt="Buyer UPI Screenshot"
+                                    className="w-12 h-12 rounded-lg object-cover border border-teal-400/40"
+                                  />
+                                  View Payment Screenshot
+                                </a>
+                              )}
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  disabled={confirmingOrderId === tx.paymentOrderId}
+                                  onClick={async () => {
+                                    setConfirmingOrderId(tx.paymentOrderId || null);
+                                    await confirmQrPayment({ orderId: tx.paymentOrderId!, confirmed: true });
+                                    setConfirmingOrderId(null);
+                                  }}
+                                  className="px-3.5 py-1.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 font-extrabold inline-flex items-center gap-1 disabled:opacity-50"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" /> Confirm Payment Received
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={confirmingOrderId === tx.paymentOrderId}
+                                  onClick={async () => {
+                                    setConfirmingOrderId(tx.paymentOrderId || null);
+                                    await confirmQrPayment({
+                                      orderId: tx.paymentOrderId!,
+                                      confirmed: false,
+                                      note: 'Payment not received yet on seller UPI app.',
+                                    });
+                                    setConfirmingOrderId(null);
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-rose-200 font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                                >
+                                  <XCircle className="w-3.5 h-3.5" /> Not Received
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
                           <div className="flex flex-wrap gap-2 pt-1">
                             {tx.buyerPhone && (
                               <a

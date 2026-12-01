@@ -237,15 +237,31 @@ function maskPayoutAccount(p?: SellerPayoutAccount): SellerPayoutAccount | undef
   if (!p) return undefined;
   return {
     legalName: p.legalName,
-    bankAccountLast4: String(p.bankAccountLast4 || '').slice(-4),
+    bankAccountLast4: p.bankAccountLast4 ? String(p.bankAccountLast4).slice(-4) : undefined,
     ifscCode: p.ifscCode,
     upiVpa: p.upiVpa,
+    paymentQrImage: p.paymentQrImage,
+    qrUpdatedAt: p.qrUpdatedAt,
     razorpayAccountId: p.razorpayAccountId,
     status: p.status,
     routeVerified: Boolean(p.routeVerified),
     lastCheckedAt: p.lastCheckedAt,
     statusNote: p.statusNote,
   };
+}
+
+function sanitizeSafeImageDataUrl(raw: unknown, maxLen = 4_000_000): { ok: true; value?: string } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: undefined };
+  const trimmed = String(raw).trim();
+  if (!trimmed) return { ok: true, value: '' };
+  if (trimmed.length > maxLen) {
+    return { ok: false, error: 'Image file is too large. Please upload a smaller screenshot (under 3 MB).' };
+  }
+  const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.exec(trimmed);
+  if (!match) {
+    return { ok: false, error: 'Only PNG, JPG, WEBP, or GIF image uploads are allowed.' };
+  }
+  return { ok: true, value: trimmed };
 }
 
 function sanitizeAccount(acc: RegisteredAccount): RegisteredAccount {
@@ -371,7 +387,17 @@ function extractDeviceLabel(req: Request): string {
 
 function isHttpsRequest(req: Request): boolean {
   const fwdProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
-  return req.secure || fwdProto.includes('https');
+  const origin = String(req.headers.origin || '').toLowerCase();
+  const referer = String(req.headers.referer || '').toLowerCase();
+  const fwdHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  return (
+    req.secure ||
+    fwdProto.includes('https') ||
+    origin.startsWith('https://') ||
+    referer.startsWith('https://') ||
+    fwdHost.endsWith('.run.app') ||
+    Boolean(process.env.K_SERVICE && process.env.APP_URL?.startsWith('https://'))
+  );
 }
 
 function setSessionCookie(req: Request, res: Response, token: string) {
@@ -497,14 +523,19 @@ function buildScopedStateForUser(user: StudentUser) {
   const metrics = getPublicMetrics();
   const routeEnabled = getRazorpayConfig().routeEnabled;
 
-  // Attach safe public settlement readiness flags to listings without exposing any bank/UPI info
+  // Attach safe public settlement readiness flags & seller QR code to listings without exposing any bank account/IFSC numbers
   const safeResources = campusState.resources.map((r) => {
     const sellerAcc = findSellerAccount(r.sellerId, r.sellerEmail);
     const payout = sellerAcc?.payoutAccount;
+    const sellerPaymentQr = r.sellerPaymentQr || payout?.paymentQrImage;
+    const sellerUpiId = payout?.upiVpa;
     return {
       ...r,
       sellerPayoutConfigured: Boolean(payout?.bankAccountLast4),
       sellerRouteVerified: Boolean(routeEnabled && payout?.routeVerified && payout?.razorpayAccountId),
+      sellerPaymentQr,
+      sellerUpiId,
+      sellerQrConfigured: Boolean(sellerPaymentQr || sellerUpiId),
     };
   });
 
@@ -675,7 +706,9 @@ function finalizePaidOrder(
   }
 
   const finalSettlementStatus: SettlementStatus =
-    order.settlementMode === 'razorpay_route_transfer'
+    order.settlementMode === 'seller_qr_direct'
+      ? 'Confirmed by Seller'
+      : order.settlementMode === 'razorpay_route_transfer'
       ? order.settlementStatus === 'Settled to Seller'
         ? 'Settled to Seller'
         : 'Transfer Initiated'
@@ -747,6 +780,7 @@ function finalizePaidOrder(
     sellerWhatsapp: resource?.sellerWhatsapp,
     paymentMethod: order.paymentMethod,
     paymentReference: gatewayPaymentId,
+    paymentProofImage: order.paymentProofImage,
     paymentOrderId: order.id,
     paymentStatus: 'Paid',
     settlementSellerId: order.settlementSellerId || order.sellerId,
@@ -761,6 +795,8 @@ function finalizePaidOrder(
     status:
       order.actionType === 'Rent'
         ? `Rental Paid (${order.rentDuration || '1 Week'}) · ${order.paymentMethod}`
+        : order.gateway === 'seller_qr'
+        ? `Sold · Seller Confirmed QR Payment (${order.paymentMethod})`
         : `Sold · Verified Payment via ${order.paymentMethod}`,
     borrowStatus: order.actionType === 'Rent' ? 'Requested' : undefined,
     rentDuration: order.rentDuration,
@@ -772,7 +808,9 @@ function finalizePaidOrder(
   };
 
   order.transactionId = tx.id;
-  if (!campusState.transactions.some((t) => t.id === tx.id)) {
+  if (campusState.transactions.some((t) => t.id === tx.id)) {
+    campusState.transactions = campusState.transactions.map((t) => (t.id === tx.id ? tx : t));
+  } else {
     campusState.transactions = [tx, ...campusState.transactions];
   }
 
@@ -954,28 +992,33 @@ async function startServer() {
 
   // --- Session & Auth Routes ---
   app.get('/api/auth/session', (req: AuthedRequest, res) => {
-    const resolved = resolveAuthSession(req);
-    if (!resolved) {
-      clearSessionCookie(req, res);
+    try {
+      const resolved = resolveAuthSession(req);
+      if (!resolved) {
+        clearSessionCookie(req, res);
+        return res.json({
+          ok: true,
+          authenticated: false,
+          user: null,
+          metrics: getPublicMetrics(),
+        });
+      }
+      resolved.session.lastActiveAt = Date.now();
+      resolved.session.expiresAt = Date.now() + SESSION_TTL_MS;
+      setSessionCookie(req, res, extractToken(req) || '');
+      persistState();
       return res.json({
         ok: true,
-        authenticated: false,
-        user: null,
+        authenticated: true,
+        user: resolved.user,
+        token: extractToken(req),
         metrics: getPublicMetrics(),
+        state: buildScopedStateForUser(resolved.user),
       });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to check session.';
+      return res.status(500).json({ ok: false, error: msg });
     }
-    resolved.session.lastActiveAt = Date.now();
-    resolved.session.expiresAt = Date.now() + SESSION_TTL_MS;
-    setSessionCookie(req, res, extractToken(req) || '');
-    persistState();
-    return res.json({
-      ok: true,
-      authenticated: true,
-      user: resolved.user,
-      token: extractToken(req),
-      metrics: getPublicMetrics(),
-      state: buildScopedStateForUser(resolved.user),
-    });
   });
 
   app.post('/api/auth/heartbeat', requireAuth, (req: AuthedRequest, res) => {
@@ -988,172 +1031,182 @@ async function startServer() {
   });
 
   app.post('/api/auth/register', (req, res) => {
-    const form = req.body || {};
-    const email = String(form.email || '');
-    if (!isPsgCollegeEmail(email)) {
-      return res.status(400).json({
-        ok: false,
-        error: `Access restricted: only ${COLLEGE_INFO.name} (${COLLEGE_INFO.allowedEmailDomain}) emails are permitted.`,
-      });
-    }
+    try {
+      const form = req.body || {};
+      const email = String(form.email || '');
+      if (!isPsgCollegeEmail(email)) {
+        return res.status(400).json({
+          ok: false,
+          error: `Access restricted: only ${COLLEGE_INFO.name} (${COLLEGE_INFO.allowedEmailDomain}) emails are permitted.`,
+        });
+      }
 
-    const cleanEmail = email.trim().toLowerCase();
-    if (campusState.registeredAccounts.some((acc) => acc.email.toLowerCase() === cleanEmail)) {
-      return res.status(409).json({
-        ok: false,
-        error: 'This PSG iTech email is already registered. Please Sign In or use Forgot Password.',
-      });
-    }
+      const cleanEmail = email.trim().toLowerCase();
+      if (campusState.registeredAccounts.some((acc) => acc.email.toLowerCase() === cleanEmail)) {
+        return res.status(409).json({
+          ok: false,
+          error: 'This PSG iTech email is already registered. Please Sign In or use Forgot Password.',
+        });
+      }
 
-    const password = String(form.password || '');
-    if (password.length < 6) {
-      return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
-    }
+      const password = String(form.password || '');
+      if (password.length < 6) {
+        return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
+      }
 
-    const phone = String(form.phone || '').trim();
-    const whatsapp = String(form.whatsapp || '').trim() || phone;
-    if (!phone) {
-      return res.status(400).json({ ok: false, error: 'Phone number is required for campus handovers.' });
-    }
+      const phone = String(form.phone || '').trim();
+      const whatsapp = String(form.whatsapp || '').trim() || phone;
+      if (!phone) {
+        return res.status(400).json({ ok: false, error: 'Phone number is required for campus handovers.' });
+      }
 
-    const creator = getCreatorByEmail(cleanEmail);
-    const mainCreator = isMainCreatorEmail(cleanEmail);
+      const creator = getCreatorByEmail(cleanEmail);
+      const mainCreator = isMainCreatorEmail(cleanEmail);
 
-    const newAcc: RegisteredAccount = {
-      id: creator ? `creator-${cleanEmail.split('@')[0]}` : `stu-${Date.now()}`,
-      name: String(form.name || '').trim() || creator?.name || cleanEmail.split('@')[0],
-      email: cleanEmail,
-      regNo: String(form.regNo || '').trim().toUpperCase() || cleanEmail.split('@')[0].toUpperCase(),
-      passwordHash: hashPassword(password),
-      phone,
-      whatsapp,
-      department: form.department || 'CSE',
-      academicYear: form.academicYear || '2nd Year',
-      semester: form.semester || 'Sem 4',
-      role: mainCreator ? 'admin' : 'student',
-      verified: true,
-      greenPoints: 100,
-      bio: creator
-        ? `${creator.role} of RE:SOURCE · ${COLLEGE_INFO.shortName}`
-        : `Verified ${COLLEGE_INFO.shortName} member.`,
-      createdAt: new Date().toISOString().slice(0, 10),
-    };
+      const newAcc: RegisteredAccount = {
+        id: creator ? `creator-${cleanEmail.split('@')[0]}` : `stu-${Date.now()}`,
+        name: String(form.name || '').trim() || creator?.name || cleanEmail.split('@')[0],
+        email: cleanEmail,
+        regNo: String(form.regNo || '').trim().toUpperCase() || cleanEmail.split('@')[0].toUpperCase(),
+        passwordHash: hashPassword(password),
+        phone,
+        whatsapp,
+        department: form.department || 'CSE',
+        academicYear: form.academicYear || '2nd Year',
+        semester: form.semester || 'Sem 4',
+        role: mainCreator ? 'admin' : 'student',
+        verified: true,
+        greenPoints: 100,
+        bio: creator
+          ? `${creator.role} of RE:SOURCE · ${COLLEGE_INFO.shortName}`
+          : `Verified ${COLLEGE_INFO.shortName} member.`,
+        createdAt: new Date().toISOString().slice(0, 10),
+      };
 
-    const sessionUser = toSessionUser(newAcc);
-    const rawToken = crypto.randomBytes(32).toString('hex');
-    const deviceLabel = extractDeviceLabel(req);
-    const sessionRecord: StoredSession = {
-      sessionId: `sess-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-      tokenHash: sha256Hex(rawToken),
-      userId: sessionUser.id,
-      email: cleanEmail,
-      name: sessionUser.name,
-      department: sessionUser.department,
-      role: sessionUser.role,
-      loginAt: nowStamp(),
-      lastActiveAt: Date.now(),
-      expiresAt: Date.now() + SESSION_TTL_MS,
-      deviceLabel,
-    };
-
-    campusState.registeredAccounts = [newAcc, ...campusState.registeredAccounts];
-    campusState.sessions = [sessionRecord, ...campusState.sessions];
-    campusState.loginEvents = [
-      {
-        id: `evt-${Date.now()}`,
+      const sessionUser = toSessionUser(newAcc);
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const deviceLabel = extractDeviceLabel(req);
+      const sessionRecord: StoredSession = {
+        sessionId: `sess-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        tokenHash: sha256Hex(rawToken),
+        userId: sessionUser.id,
         email: cleanEmail,
         name: sessionUser.name,
         department: sessionUser.department,
-        event: 'register' as const,
-        timestamp: nowStamp(),
+        role: sessionUser.role,
+        loginAt: nowStamp(),
+        lastActiveAt: Date.now(),
+        expiresAt: Date.now() + SESSION_TTL_MS,
         deviceLabel,
-      },
-      ...campusState.loginEvents,
-    ].slice(0, 400);
-    upsertVisitLog(sessionUser);
-    persistState();
+      };
 
-    setSessionCookie(req, res, rawToken);
-    broadcastUpdate('metrics');
+      campusState.registeredAccounts = [newAcc, ...campusState.registeredAccounts];
+      campusState.sessions = [sessionRecord, ...campusState.sessions];
+      campusState.loginEvents = [
+        {
+          id: `evt-${Date.now()}`,
+          email: cleanEmail,
+          name: sessionUser.name,
+          department: sessionUser.department,
+          event: 'register' as const,
+          timestamp: nowStamp(),
+          deviceLabel,
+        },
+        ...campusState.loginEvents,
+      ].slice(0, 400);
+      upsertVisitLog(sessionUser);
+      persistState();
 
-    return res.json({
-      ok: true,
-      token: rawToken,
-      user: sessionUser,
-      state: buildScopedStateForUser(sessionUser),
-    });
+      setSessionCookie(req, res, rawToken);
+      broadcastUpdate('metrics');
+
+      return res.json({
+        ok: true,
+        token: rawToken,
+        user: sessionUser,
+        state: buildScopedStateForUser(sessionUser),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Registration failed due to server error.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
   });
 
   app.post('/api/auth/login', (req, res) => {
-    const email = String(req.body?.email || '');
-    const password = String(req.body?.password || '');
+    try {
+      const email = String(req.body?.email || '');
+      const password = String(req.body?.password || '');
 
-    if (!isPsgCollegeEmail(email)) {
-      return res.status(400).json({
-        ok: false,
-        error: `Access restricted: only ${COLLEGE_INFO.name} (${COLLEGE_INFO.allowedEmailDomain}) emails are permitted.`,
-      });
-    }
+      if (!isPsgCollegeEmail(email)) {
+        return res.status(400).json({
+          ok: false,
+          error: `Access restricted: only ${COLLEGE_INFO.name} (${COLLEGE_INFO.allowedEmailDomain}) emails are permitted.`,
+        });
+      }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const account = campusState.registeredAccounts.find((acc) => acc.email.toLowerCase() === cleanEmail);
-    if (!account) {
-      return res.status(404).json({
-        ok: false,
-        error: 'No account found with this PSG iTech email. Please click "Set Password / Register" first.',
-      });
-    }
+      const cleanEmail = email.trim().toLowerCase();
+      const account = campusState.registeredAccounts.find((acc) => acc.email.toLowerCase() === cleanEmail);
+      if (!account) {
+        return res.status(404).json({
+          ok: false,
+          error: 'No account found with this PSG iTech email. Please click "Set Password / Register" first.',
+        });
+      }
 
-    const valid = verifyPassword(password, account.passwordHash);
-    if (!valid) {
-      return res.status(401).json({
-        ok: false,
-        error: 'Incorrect password. Please check your password or use "Forgot Password".',
-      });
-    }
+      const valid = verifyPassword(password, account.passwordHash);
+      if (!valid) {
+        return res.status(401).json({
+          ok: false,
+          error: 'Incorrect password. Please check your password or use "Forgot Password".',
+        });
+      }
 
-    const sessionUser = toSessionUser(account);
-    const rawToken = crypto.randomBytes(32).toString('hex');
-    const deviceLabel = extractDeviceLabel(req);
-    const sessionRecord: StoredSession = {
-      sessionId: `sess-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-      tokenHash: sha256Hex(rawToken),
-      userId: sessionUser.id,
-      email: cleanEmail,
-      name: sessionUser.name,
-      department: sessionUser.department,
-      role: sessionUser.role,
-      loginAt: nowStamp(),
-      lastActiveAt: Date.now(),
-      expiresAt: Date.now() + SESSION_TTL_MS,
-      deviceLabel,
-    };
-
-    campusState.sessions = [sessionRecord, ...campusState.sessions];
-    campusState.loginEvents = [
-      {
-        id: `evt-${Date.now()}`,
+      const sessionUser = toSessionUser(account);
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const deviceLabel = extractDeviceLabel(req);
+      const sessionRecord: StoredSession = {
+        sessionId: `sess-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        tokenHash: sha256Hex(rawToken),
+        userId: sessionUser.id,
         email: cleanEmail,
         name: sessionUser.name,
         department: sessionUser.department,
-        event: 'login' as const,
-        timestamp: nowStamp(),
+        role: sessionUser.role,
+        loginAt: nowStamp(),
+        lastActiveAt: Date.now(),
+        expiresAt: Date.now() + SESSION_TTL_MS,
         deviceLabel,
-      },
-      ...campusState.loginEvents,
-    ].slice(0, 400);
-    upsertVisitLog(sessionUser);
-    persistState();
+      };
 
-    setSessionCookie(req, res, rawToken);
-    broadcastUpdate('metrics');
+      campusState.sessions = [sessionRecord, ...campusState.sessions];
+      campusState.loginEvents = [
+        {
+          id: `evt-${Date.now()}`,
+          email: cleanEmail,
+          name: sessionUser.name,
+          department: sessionUser.department,
+          event: 'login' as const,
+          timestamp: nowStamp(),
+          deviceLabel,
+        },
+        ...campusState.loginEvents,
+      ].slice(0, 400);
+      upsertVisitLog(sessionUser);
+      persistState();
 
-    return res.json({
-      ok: true,
-      token: rawToken,
-      user: sessionUser,
-      state: buildScopedStateForUser(sessionUser),
-    });
+      setSessionCookie(req, res, rawToken);
+      broadcastUpdate('metrics');
+
+      return res.json({
+        ok: true,
+        token: rawToken,
+        user: sessionUser,
+        state: buildScopedStateForUser(sessionUser),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Sign-in failed due to server error.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
   });
 
   app.post('/api/auth/logout', (req: AuthedRequest, res) => {
@@ -1184,77 +1237,86 @@ async function startServer() {
   });
 
   app.post('/api/auth/request-reset', (req, res) => {
-    const email = String(req.body?.email || '');
-    if (!isPsgCollegeEmail(email)) {
-      return res.status(400).json({
-        ok: false,
-        error: `Please enter a valid ${COLLEGE_INFO.allowedEmailDomain} email address.`,
-      });
+    try {
+      const email = String(req.body?.email || '');
+      if (!isPsgCollegeEmail(email)) {
+        return res.status(400).json({
+          ok: false,
+          error: `Please enter a valid ${COLLEGE_INFO.allowedEmailDomain} email address.`,
+        });
+      }
+      const cleanEmail = email.trim().toLowerCase();
+      const exists = campusState.registeredAccounts.some((acc) => acc.email.toLowerCase() === cleanEmail);
+      if (!exists) {
+        return res.status(404).json({
+          ok: false,
+          error: 'No registered account found for this PSG iTech email. Create an account first.',
+        });
+      }
+      const code = String(crypto.randomInt(100000, 1000000));
+      campusState.passwordResets[cleanEmail] = {
+        codeHash: sha256Hex(code),
+        expiresAt: Date.now() + 10 * 60 * 1000,
+        attempts: 0,
+      };
+      persistState();
+      return res.json({ ok: true, code });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to issue reset code.';
+      return res.status(500).json({ ok: false, error: msg });
     }
-    const cleanEmail = email.trim().toLowerCase();
-    const exists = campusState.registeredAccounts.some((acc) => acc.email.toLowerCase() === cleanEmail);
-    if (!exists) {
-      return res.status(404).json({
-        ok: false,
-        error: 'No registered account found for this PSG iTech email. Create an account first.',
-      });
-    }
-    const code = String(crypto.randomInt(100000, 1000000));
-    campusState.passwordResets[cleanEmail] = {
-      codeHash: sha256Hex(code),
-      expiresAt: Date.now() + 10 * 60 * 1000,
-      attempts: 0,
-    };
-    persistState();
-    return res.json({ ok: true, code });
   });
 
   app.post('/api/auth/reset-password', (req, res) => {
-    const email = String(req.body?.email || '');
-    const code = String(req.body?.code || '').trim();
-    const newPassword = String(req.body?.newPassword || '');
-    if (!isPsgCollegeEmail(email)) {
-      return res.status(400).json({ ok: false, error: 'Invalid PSG iTech email.' });
-    }
-    if (!code) {
-      return res.status(400).json({ ok: false, error: 'Verification code is required.' });
-    }
-    if (newPassword.length < 6) {
-      return res.status(400).json({ ok: false, error: 'New password must be at least 6 characters long.' });
-    }
+    try {
+      const email = String(req.body?.email || '');
+      const code = String(req.body?.code || '').trim();
+      const newPassword = String(req.body?.newPassword || '');
+      if (!isPsgCollegeEmail(email)) {
+        return res.status(400).json({ ok: false, error: 'Invalid PSG iTech email.' });
+      }
+      if (!code) {
+        return res.status(400).json({ ok: false, error: 'Verification code is required.' });
+      }
+      if (newPassword.length < 6) {
+        return res.status(400).json({ ok: false, error: 'New password must be at least 6 characters long.' });
+      }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const resetRec = campusState.passwordResets[cleanEmail];
-    if (!resetRec || Date.now() > resetRec.expiresAt) {
+      const cleanEmail = email.trim().toLowerCase();
+      const resetRec = campusState.passwordResets[cleanEmail];
+      if (!resetRec || Date.now() > resetRec.expiresAt) {
+        delete campusState.passwordResets[cleanEmail];
+        persistState();
+        return res.status(400).json({ ok: false, error: 'Verification code expired or not requested. Request a new code.' });
+      }
+      if (resetRec.attempts >= 5) {
+        return res.status(429).json({ ok: false, error: 'Too many invalid code attempts. Request a new code.' });
+      }
+
+      if (!safeTimingEqualHex(resetRec.codeHash, sha256Hex(code))) {
+        resetRec.attempts += 1;
+        persistState();
+        return res.status(400).json({ ok: false, error: 'Invalid 6-digit verification code.' });
+      }
+
+      const idx = campusState.registeredAccounts.findIndex((acc) => acc.email.toLowerCase() === cleanEmail);
+      if (idx < 0) {
+        return res.status(404).json({ ok: false, error: 'Account not found.' });
+      }
+
+      campusState.registeredAccounts[idx] = {
+        ...campusState.registeredAccounts[idx],
+        passwordHash: hashPassword(newPassword),
+      };
       delete campusState.passwordResets[cleanEmail];
+      campusState.sessions = campusState.sessions.filter((s) => s.email.toLowerCase() !== cleanEmail);
       persistState();
-      return res.status(400).json({ ok: false, error: 'Verification code expired or not requested. Request a new code.' });
+      broadcastUpdate('metrics');
+      return res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reset password.';
+      return res.status(500).json({ ok: false, error: msg });
     }
-    if (resetRec.attempts >= 5) {
-      return res.status(429).json({ ok: false, error: 'Too many invalid code attempts. Request a new code.' });
-    }
-
-    if (!safeTimingEqualHex(resetRec.codeHash, sha256Hex(code))) {
-      resetRec.attempts += 1;
-      persistState();
-      return res.status(400).json({ ok: false, error: 'Invalid 6-digit verification code.' });
-    }
-
-    const idx = campusState.registeredAccounts.findIndex((acc) => acc.email.toLowerCase() === cleanEmail);
-    if (idx < 0) {
-      return res.status(404).json({ ok: false, error: 'Account not found.' });
-    }
-
-    campusState.registeredAccounts[idx] = {
-      ...campusState.registeredAccounts[idx],
-      passwordHash: hashPassword(newPassword),
-    };
-    delete campusState.passwordResets[cleanEmail];
-    // Revoke existing sessions on password reset
-    campusState.sessions = campusState.sessions.filter((s) => s.email.toLowerCase() !== cleanEmail);
-    persistState();
-    broadcastUpdate('metrics');
-    return res.json({ ok: true });
   });
 
   app.post('/api/auth/update-account', requireAuth, (req: AuthedRequest, res) => {
@@ -1386,6 +1448,36 @@ async function startServer() {
       );
     }
 
+    const qrCheck = sanitizeSafeImageDataUrl(form.sellerPaymentQr);
+    if (qrCheck.ok === false) {
+      return res.status(400).json({ ok: false, error: `Payment QR image error: ${qrCheck.error}` });
+    }
+    const cleanQrImage = qrCheck.value ? qrCheck.value : undefined;
+
+    // Also save QR onto seller's profile payoutAccount if provided and not yet configured
+    if (cleanQrImage) {
+      campusState.registeredAccounts = campusState.registeredAccounts.map((a) => {
+        if (a.email.toLowerCase() !== user.email.toLowerCase()) return a;
+        const existingPayout = a.payoutAccount;
+        return {
+          ...a,
+          payoutAccount: {
+            legalName: existingPayout?.legalName || user.name,
+            bankAccountLast4: existingPayout?.bankAccountLast4,
+            ifscCode: existingPayout?.ifscCode,
+            upiVpa: existingPayout?.upiVpa,
+            razorpayAccountId: existingPayout?.razorpayAccountId,
+            paymentQrImage: cleanQrImage,
+            qrUpdatedAt: nowStamp(),
+            status: existingPayout?.status || 'not_connected',
+            routeVerified: Boolean(existingPayout?.routeVerified),
+            lastCheckedAt: nowStamp(),
+            statusNote: existingPayout?.statusNote || 'Seller Payment QR Code saved for direct UPI scan & pay.',
+          },
+        };
+      });
+    }
+
     const newItem: ResourceItem = {
       id: `res-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
       name,
@@ -1425,6 +1517,7 @@ async function startServer() {
       sellerEmail: user.email,
       sellerPhone,
       sellerWhatsapp,
+      sellerPaymentQr: cleanQrImage,
       sellerRating: 5.0,
       verified: true,
       status: 'Available',
@@ -1460,6 +1553,11 @@ async function startServer() {
     }
 
     const updates = req.body || {};
+    const qrCheck = sanitizeSafeImageDataUrl(updates.sellerPaymentQr);
+    if (qrCheck.ok === false) {
+      return res.status(400).json({ ok: false, error: `Payment QR image error: ${qrCheck.error}` });
+    }
+
     const nextAction = (updates.action || existing.action) as ResourceItem['action'];
 
     let nextPrice = existing.price;
@@ -1499,6 +1597,7 @@ async function startServer() {
       ...(updates.category !== undefined ? { category: String(updates.category) } : {}),
       ...(Array.isArray(updates.images) && updates.images.length > 0 ? { images: updates.images.slice(0, 6) } : {}),
       ...(Array.isArray(updates.videos) ? { videos: updates.videos.slice(0, 3) } : {}),
+      ...(updates.sellerPaymentQr !== undefined ? { sellerPaymentQr: qrCheck.value || undefined } : {}),
       originalPrice: nextOriginalPrice,
       price: nextPrice,
       ...(updates.negotiable !== undefined ? { negotiable: Boolean(updates.negotiable) } : {}),
@@ -1769,7 +1868,84 @@ async function startServer() {
     return res.json({ ok: true, negotiation: updated, state: buildScopedStateForUser(user) });
   });
 
-  // --- Seller Payout Account Onboarding & Verification (Razorpay Route) ---
+  // --- Seller Payment QR Code & Payout Account Onboarding ---
+  app.post('/api/seller/payment-qr', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const body = req.body || {};
+      const existingAcc = campusState.registeredAccounts.find(
+        (a) => a.email.toLowerCase() === user.email.toLowerCase()
+      );
+      if (!existingAcc) {
+        return res.status(404).json({ ok: false, error: 'Account not found.' });
+      }
+
+      const qrCheck = sanitizeSafeImageDataUrl(body.paymentQrImage);
+      if (qrCheck.ok === false) {
+        return res.status(400).json({ ok: false, error: qrCheck.error });
+      }
+
+      const upiVpa = body.upiVpa !== undefined ? String(body.upiVpa || '').trim() : existingAcc.payoutAccount?.upiVpa || '';
+      if (upiVpa && !/^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(upiVpa)) {
+        return res.status(400).json({ ok: false, error: 'Enter a valid UPI ID (e.g. name@okaxis) or leave blank.' });
+      }
+
+      const clearQr = Boolean(body.clearQr);
+      const nextQrImage = clearQr
+        ? undefined
+        : qrCheck.value !== undefined
+        ? qrCheck.value || undefined
+        : existingAcc.payoutAccount?.paymentQrImage;
+
+      if (!clearQr && !nextQrImage && !upiVpa) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Please upload your Payment QR Code image or enter your UPI ID.',
+        });
+      }
+
+      const prevPayout = existingAcc.payoutAccount;
+      const legalName = String(body.legalName || prevPayout?.legalName || user.name).trim() || user.name;
+      const payoutAccount: SellerPayoutAccount = {
+        legalName,
+        bankAccountLast4: prevPayout?.bankAccountLast4,
+        ifscCode: prevPayout?.ifscCode,
+        upiVpa: upiVpa || undefined,
+        paymentQrImage: nextQrImage,
+        qrUpdatedAt: nextQrImage ? nowStamp() : undefined,
+        razorpayAccountId: prevPayout?.razorpayAccountId,
+        status: prevPayout?.status || 'not_connected',
+        routeVerified: Boolean(prevPayout?.routeVerified),
+        lastCheckedAt: nowStamp(),
+        statusNote: nextQrImage
+          ? 'Seller Payment QR Code is active. Buyers can scan & pay directly via GPay, PhonePe, Paytm, or any UPI app.'
+          : upiVpa
+          ? `Seller UPI ID (${upiVpa}) active for direct scan & pay QR generation.`
+          : 'Seller Payment QR removed.',
+      };
+
+      campusState.registeredAccounts = campusState.registeredAccounts.map((acc) =>
+        acc.email.toLowerCase() === existingAcc.email.toLowerCase() ? { ...acc, payoutAccount } : acc
+      );
+
+      persistState();
+      broadcastUpdate('resources');
+
+      const updatedAcc = campusState.registeredAccounts.find(
+        (a) => a.email.toLowerCase() === existingAcc.email.toLowerCase()
+      )!;
+      return res.json({
+        ok: true,
+        payoutAccount: maskPayoutAccount(payoutAccount),
+        updatedUser: toSessionUser(updatedAcc),
+        state: buildScopedStateForUser(toSessionUser(updatedAcc)),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to save Payment QR Code.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
   app.post('/api/seller/payout-account', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.authUser!;
@@ -1787,17 +1963,24 @@ async function startServer() {
         return res.status(404).json({ ok: false, error: 'Account not found.' });
       }
 
+      const qrCheck = sanitizeSafeImageDataUrl(body.paymentQrImage);
+      if (qrCheck.ok === false) {
+        return res.status(400).json({ ok: false, error: qrCheck.error });
+      }
+
       if (legalName.length < 2) {
         return res.status(400).json({ ok: false, error: 'Account holder legal name is required.' });
       }
-      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifscCode)) {
+
+      const hasBankInput = Boolean(rawAccountNumber || ifscCode);
+      if (hasBankInput && !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifscCode)) {
         return res.status(400).json({
           ok: false,
           error: 'Enter a valid 11-character bank IFSC code (e.g. SBIN0001234).',
         });
       }
 
-      let last4 = existingAcc.payoutAccount?.bankAccountLast4 || '';
+      let last4 = existingAcc.payoutAccount?.bankAccountLast4 || undefined;
       if (rawAccountNumber) {
         if (!/^[0-9]{9,18}$/.test(rawAccountNumber)) {
           return res.status(400).json({
@@ -1806,11 +1989,6 @@ async function startServer() {
           });
         }
         last4 = rawAccountNumber.slice(-4);
-      } else if (!last4) {
-        return res.status(400).json({
-          ok: false,
-          error: 'Enter your 9–18 digit bank account number to link payouts.',
-        });
       }
 
       if (upiVpa && !/^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(upiVpa)) {
@@ -1823,14 +2001,27 @@ async function startServer() {
         });
       }
 
+      const nextQrImage =
+        qrCheck.value !== undefined ? qrCheck.value || undefined : existingAcc.payoutAccount?.paymentQrImage;
+
+      if (!last4 && !nextQrImage && !upiVpa) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Please upload your Payment QR Code, enter a UPI ID, or provide your bank account details.',
+        });
+      }
+
       const cfg = getRazorpayConfig();
       let razorpayAccountId = suppliedAccountId || existingAcc.payoutAccount?.razorpayAccountId;
-      let status: SellerPayoutStatus = 'pending_kyc';
-      let routeVerified = false;
-      let statusNote =
-        'Bank details saved safely (masked). Direct automated seller transfers via Razorpay Route require Razorpay Route activation and seller KYC verification.';
+      let status: SellerPayoutStatus = existingAcc.payoutAccount?.status || 'not_connected';
+      let routeVerified = Boolean(existingAcc.payoutAccount?.routeVerified);
+      let statusNote = nextQrImage
+        ? 'Seller Payment QR Code saved & active for direct buyer UPI scan & pay.'
+        : 'Payment profile saved safely.';
 
-      if (cfg.configured && cfg.routeEnabled) {
+      if (last4 && cfg.configured && cfg.routeEnabled) {
+        status = 'pending_kyc';
+        routeVerified = false;
         const authHeader = Buffer.from(`${cfg.keyId}:${cfg.keySecret}`).toString('base64');
 
         if (razorpayAccountId) {
@@ -1908,23 +2099,27 @@ async function startServer() {
             } else {
               statusNote =
                 createData?.error?.description ||
-                'Razorpay Route Linked Account creation requires Route feature approval & KYC on the platform Razorpay merchant account. Payments will hold in the marketplace account meanwhile.';
+                'Razorpay Route Linked Account creation requires Route feature approval & KYC on the platform Razorpay merchant account.';
             }
           } catch {
             statusNote =
               'Unable to contact Razorpay Route API. Masked payout profile saved locally pending Route KYC verification.';
           }
         }
-      } else if (cfg.configured && !cfg.routeEnabled) {
-        statusNote =
-          'Bank details saved & masked. Set RAZORPAY_ROUTE_ENABLED=true after enabling Razorpay Route on your Razorpay merchant account and completing seller KYC to route transfers directly.';
+      } else if (last4) {
+        status = 'pending_kyc';
+        statusNote = nextQrImage
+          ? 'Payment QR Code & masked bank profile saved.'
+          : 'Bank details saved & masked.';
       }
 
       const payoutAccount: SellerPayoutAccount = {
         legalName,
         bankAccountLast4: last4,
-        ifscCode,
+        ifscCode: ifscCode || existingAcc.payoutAccount?.ifscCode,
         upiVpa: upiVpa || undefined,
+        paymentQrImage: nextQrImage,
+        qrUpdatedAt: nextQrImage ? nowStamp() : undefined,
         razorpayAccountId: razorpayAccountId || undefined,
         status,
         routeVerified,
@@ -2133,6 +2328,15 @@ async function startServer() {
 
       const sellerAcc = findSellerAccount(sellerId, sellerEmail);
       const sellerPayout = sellerAcc?.payoutAccount;
+      const listingObj = campusState.resources.find((r) => r.id === resourceId);
+      const effectiveSellerQr = listingObj?.sellerPaymentQr || sellerPayout?.paymentQrImage;
+      const effectiveSellerUpi = sellerPayout?.upiVpa;
+
+      const isUpiOnlineMethod =
+        paymentMethod === 'Google Pay (GPay)' ||
+        paymentMethod === 'PhonePe' ||
+        paymentMethod === 'Paytm' ||
+        paymentMethod === 'BHIM / Other UPI';
 
       // Prevent duplicate active or already-paid orders for same buyer + resource/fine
       const now = Date.now();
@@ -2142,13 +2346,46 @@ async function startServer() {
           o.actionType === actionType &&
           (actionType === 'Fine' ? o.fineTxId === fineTxId : o.resourceId === resourceId) &&
           (o.status === 'Paid' ||
+            o.status === 'Pending Verification' ||
             ((o.status === 'Created' || o.status === 'Pending') && o.expiresAt > now))
       );
       if (duplicate) {
         if (duplicate.status === 'Paid') {
           return res.status(409).json({ ok: false, error: 'Payment has already been completed for this item.' });
         }
-        if (duplicate.paymentMethod === paymentMethod) {
+        if (duplicate.status === 'Pending Verification') {
+          return res.json({
+            ok: true,
+            reused: true,
+            order: duplicate,
+            sellerQr:
+              duplicate.gateway === 'seller_qr'
+                ? {
+                    qrImage: duplicate.sellerQrImage,
+                    upiVpa: duplicate.sellerUpiId,
+                    sellerName,
+                    amountInr: duplicate.amountInr,
+                  }
+                : undefined,
+          });
+        }
+        if (duplicate.paymentMethod === paymentMethod && duplicate.amountInr === amountInr) {
+          if (duplicate.gateway === 'seller_qr') {
+            // Refresh seller QR image if seller updated it
+            if (effectiveSellerQr && !duplicate.sellerQrImage) duplicate.sellerQrImage = effectiveSellerQr;
+            if (effectiveSellerUpi && !duplicate.sellerUpiId) duplicate.sellerUpiId = effectiveSellerUpi;
+            return res.json({
+              ok: true,
+              reused: true,
+              order: duplicate,
+              sellerQr: {
+                qrImage: duplicate.sellerQrImage,
+                upiVpa: duplicate.sellerUpiId,
+                sellerName,
+                amountInr: duplicate.amountInr,
+              },
+            });
+          }
           const cfg = getRazorpayConfig();
           return res.json({
             ok: true,
@@ -2305,15 +2542,71 @@ async function startServer() {
         return res.json({ ok: true, order: handoverOrder, state: buildScopedStateForUser(buyer) });
       }
 
-      // Online payment methods require real Razorpay credentials on server (no hardcoded shared UPI ID fallback)
+      // Seller Uploaded QR Code / UPI Direct Scan & Pay (GPay, PhonePe, Paytm, BHIM UPI)
+      if (isUpiOnlineMethod && (effectiveSellerQr || effectiveSellerUpi)) {
+        const qrOrderId = `ord-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const qrOrder: PaymentOrder = {
+          id: qrOrderId,
+          gateway: 'seller_qr',
+          sellerQrImage: effectiveSellerQr,
+          sellerUpiId: effectiveSellerUpi,
+          actionType,
+          resourceId: resourceId || fineTxId || '',
+          resourceName,
+          negotiationId,
+          fineTxId,
+          buyerId: buyer.id,
+          buyerEmail: buyer.email,
+          buyerName: buyer.name,
+          sellerId,
+          sellerEmail,
+          sellerName,
+          listedPriceInr,
+          amountInr,
+          amountPaise: amountInr * 100,
+          paymentMethod,
+          status: 'Pending',
+          settlementSellerId: sellerId,
+          settlementSellerName: sellerName,
+          settlementSellerEmail: sellerEmail,
+          settlementMode: 'seller_qr_direct',
+          settlementStatus: 'Awaiting Seller Confirmation',
+          settlementNote: `Direct UPI QR scan & pay to ${sellerName}. Seller confirms receipt after checking UPI app.`,
+          rentDuration: actionType === 'Rent' ? `${rentWeeks} Week(s)` : undefined,
+          rentReturnDate,
+          rentMutualNote,
+          buyerPhone,
+          buyerWhatsapp,
+          createdAt: nowStamp(),
+          expiresAt: now + 15 * 60 * 1000,
+        };
+        campusState.paymentOrders = [qrOrder, ...campusState.paymentOrders];
+        persistState();
+
+        return res.json({
+          ok: true,
+          order: qrOrder,
+          sellerQr: {
+            qrImage: effectiveSellerQr,
+            upiVpa: effectiveSellerUpi,
+            sellerName,
+            amountInr,
+          },
+        });
+      }
+
+      // If no seller QR was uploaded, check Razorpay credentials before failing with helpful prompt
       const cfg = getRazorpayConfig();
       if (!cfg.configured) {
-        return res.status(503).json({
+        return res.status(isUpiOnlineMethod ? 400 : 503).json({
           ok: false,
-          missingGatewayConfig: true,
+          missingSellerQr: isUpiOnlineMethod && !effectiveSellerQr && !effectiveSellerUpi,
+          missingGatewayConfig: !cfg.configured,
           missingVars: ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET'],
           error:
-            'Online UPI/Card payment gateway is not configured yet. Set RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_WEBHOOK_SECRET in server environment Secrets (plus RAZORPAY_ROUTE_ENABLED=true for direct seller transfers), or pay in person using Campus Handover.',
+            isUpiOnlineMethod && !effectiveSellerQr && !effectiveSellerUpi
+              ? `${sellerName} hasn't uploaded their Payment QR Code yet. You can notify ${sellerName} to upload their QR Code in Dashboard, or switch to Campus Cash Handover.`
+              : 'Online Card/NetBanking gateway is not configured yet. Ask the seller to upload their UPI Payment QR Code or use Campus Handover.',
         });
       }
 
@@ -2559,6 +2852,240 @@ async function startServer() {
       const msg = err instanceof Error ? err.message : 'Payment verification failed.';
       return res.status(500).json({ ok: false, error: msg });
     }
+  });
+
+  // Buyer submits UPI Transaction / UTR proof after scanning Seller QR Code
+  app.post('/api/payments/qr-submit', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const buyer = req.authUser!;
+      const orderId = String(req.body?.orderId || '');
+      const rawRef = String(req.body?.upiTransactionRef || '').trim();
+      const upiTransactionRef = rawRef.replace(/\s+/g, '');
+
+      const order = campusState.paymentOrders.find((o) => o.id === orderId);
+      if (!order) {
+        return res.status(404).json({ ok: false, error: 'Payment order not found.' });
+      }
+      if (order.buyerEmail.toLowerCase() !== buyer.email.toLowerCase()) {
+        return res.status(403).json({ ok: false, error: 'Forbidden: Order belongs to another user.' });
+      }
+      if (order.gateway !== 'seller_qr') {
+        return res.status(400).json({ ok: false, error: 'This order does not use seller QR payment.' });
+      }
+      if (order.status === 'Paid') {
+        return res.json({ ok: true, order, state: buildScopedStateForUser(buyer) });
+      }
+      if (Date.now() > order.expiresAt && order.status !== 'Pending Verification') {
+        order.status = 'Timed Out';
+        persistState();
+        return res.status(408).json({ ok: false, error: 'QR payment session expired. Please initiate a fresh order.' });
+      }
+      if (!/^[A-Za-z0-9._-]{6,64}$/.test(upiTransactionRef)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Enter a valid UPI Transaction ID / UTR reference number (at least 6 letters/digits from your payment app).',
+        });
+      }
+
+      const proofCheck = sanitizeSafeImageDataUrl(req.body?.paymentProofImage);
+      if (proofCheck.ok === false) {
+        return res.status(400).json({ ok: false, error: proofCheck.error });
+      }
+
+      order.status = 'Pending Verification';
+      order.upiTransactionRef = upiTransactionRef;
+      if (proofCheck.value) order.paymentProofImage = proofCheck.value;
+      order.settlementMode = 'seller_qr_direct';
+      order.settlementStatus = 'Awaiting Seller Confirmation';
+      order.settlementNote = `Buyer submitted UTR ${upiTransactionRef} after scanning ${order.sellerName}'s QR Code. Waiting for seller confirmation.`;
+
+      if (order.actionType === 'Fine' && order.fineTxId) {
+        order.transactionId = order.fineTxId;
+        campusState.transactions = campusState.transactions.map((t) =>
+          t.id === order.fineTxId
+            ? {
+                ...t,
+                paymentOrderId: order.id,
+                paymentMethod: order.paymentMethod,
+                paymentReference: upiTransactionRef,
+                paymentProofImage: order.paymentProofImage,
+                paymentStatus: 'Pending Verification',
+                settlementStatus: 'Awaiting Seller Confirmation',
+                settlementNote: order.settlementNote,
+                status: `QR Fine Proof Submitted (UTR: ${upiTransactionRef}) · Awaiting Seller Confirmation`,
+              }
+            : t
+        );
+      } else {
+        const resObj = campusState.resources.find((r) => r.id === order.resourceId);
+        const txId = order.transactionId || `tx-${Date.now()}`;
+        const pendingTx: CampusTransaction = {
+          id: txId,
+          type: order.actionType === 'Rent' ? 'Rent' : 'Purchase',
+          resourceId: order.resourceId,
+          resourceName: order.resourceName,
+          fromDept: resObj?.department || 'CSE',
+          toDept: buyer.department,
+          counterpartName: order.sellerName,
+          buyerId: buyer.id,
+          buyerName: buyer.name,
+          buyerEmail: buyer.email,
+          buyerPhone: order.buyerPhone,
+          buyerWhatsapp: order.buyerWhatsapp,
+          sellerId: order.sellerId,
+          sellerName: order.sellerName,
+          sellerEmail: order.sellerEmail,
+          sellerPhone: resObj?.sellerPhone,
+          sellerWhatsapp: resObj?.sellerWhatsapp,
+          paymentMethod: order.paymentMethod,
+          paymentReference: upiTransactionRef,
+          paymentProofImage: order.paymentProofImage,
+          paymentOrderId: order.id,
+          paymentStatus: 'Pending Verification',
+          settlementSellerId: order.settlementSellerId || order.sellerId,
+          settlementSellerName: order.settlementSellerName || order.sellerName,
+          settlementSellerEmail: order.settlementSellerEmail || order.sellerEmail,
+          settlementMode: 'seller_qr_direct',
+          settlementStatus: 'Awaiting Seller Confirmation',
+          settlementNote: order.settlementNote,
+          negotiationId: order.negotiationId,
+          status: `QR Paid (UTR: ${upiTransactionRef}) · Awaiting Seller Confirmation`,
+          borrowStatus: order.actionType === 'Rent' ? 'Requested' : undefined,
+          rentDuration: order.rentDuration,
+          returnDate: order.rentReturnDate || (order.actionType === 'Rent' ? '2026-12-12' : undefined),
+          handoverPhoto: resObj?.images?.[0],
+          note: order.rentMutualNote,
+          date: new Date().toISOString().slice(0, 10),
+          amount: order.amountInr,
+        };
+        order.transactionId = txId;
+        if (campusState.transactions.some((t) => t.id === txId)) {
+          campusState.transactions = campusState.transactions.map((t) => (t.id === txId ? pendingTx : t));
+        } else {
+          campusState.transactions = [pendingTx, ...campusState.transactions];
+        }
+        if (order.actionType === 'Purchase' && resObj && resObj.quantity === 1 && resObj.status === 'Available') {
+          campusState.resources = campusState.resources.map((r) =>
+            r.id === resObj.id ? { ...r, status: 'Reserved' } : r
+          );
+        }
+      }
+
+      pushNotification(
+        `${buyer.name} scanned your QR & paid ₹${order.amountInr} for "${order.resourceName}" (UTR: ${upiTransactionRef}). Confirm receipt in Dashboard > Selling History.`,
+        order.sellerEmail
+      );
+      pushNotification(
+        `Payment proof (UTR: ${upiTransactionRef}) sent to ${order.sellerName} for confirmation.`,
+        order.buyerEmail
+      );
+
+      persistState();
+      broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
+      return res.json({
+        ok: true,
+        order,
+        state: buildScopedStateForUser(buyer),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to submit QR payment proof.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // Seller confirms (or rejects) receipt of QR scan payment
+  app.post('/api/payments/qr-confirm', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const actor = req.authUser!;
+      const orderId = String(req.body?.orderId || '');
+      const confirmed = Boolean(req.body?.confirmed);
+      const note = String(req.body?.note || '').trim();
+
+      const order = campusState.paymentOrders.find(
+        (o) => o.id === orderId || o.transactionId === orderId || o.fineTxId === orderId
+      );
+      if (!order) {
+        return res.status(404).json({ ok: false, error: 'Payment order not found.' });
+      }
+      const isSeller =
+        order.sellerId === actor.id ||
+        (Boolean(order.sellerEmail) && order.sellerEmail!.toLowerCase() === actor.email.toLowerCase());
+      if (!isSeller && !isMainCreatorEmail(actor.email)) {
+        return res.status(403).json({ ok: false, error: 'Only the seller can confirm receipt of this QR payment.' });
+      }
+      if (order.gateway !== 'seller_qr') {
+        return res.status(400).json({ ok: false, error: 'Order is not a seller QR payment.' });
+      }
+
+      if (confirmed) {
+        if (order.status === 'Paid') {
+          return res.json({ ok: true, order, state: buildScopedStateForUser(actor) });
+        }
+        order.qrConfirmedBySeller = true;
+        order.qrConfirmedAt = nowStamp();
+        order.settlementMode = 'seller_qr_direct';
+        order.settlementStatus = 'Confirmed by Seller';
+        order.settlementNote = `Seller ${order.sellerName} confirmed receiving ₹${order.amountInr} directly via ${order.paymentMethod} (UTR: ${order.upiTransactionRef || 'N/A'}).`;
+        const result = finalizePaidOrder(order, order.upiTransactionRef || `QR-${order.id}`);
+        broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
+        broadcastUpdate('resources');
+        return res.json({
+          ok: true,
+          order: result.order,
+          transaction: result.tx,
+          state: buildScopedStateForUser(actor),
+        });
+      } else {
+        order.status = 'Failed';
+        order.qrConfirmedBySeller = false;
+        order.failureReason = note || 'Seller could not verify UPI payment receipt yet.';
+        order.settlementStatus = 'Pending';
+        if (order.transactionId) {
+          campusState.transactions = campusState.transactions.map((t) =>
+            t.id === order.transactionId
+              ? {
+                  ...t,
+                  paymentStatus: 'Failed',
+                  status: `Payment Not Confirmed by Seller (${order.upiTransactionRef || 'Check UTR'})`,
+                }
+              : t
+          );
+        }
+        if (order.actionType === 'Purchase') {
+          campusState.resources = campusState.resources.map((r) =>
+            r.id === order.resourceId && r.status === 'Reserved' ? { ...r, status: 'Available' } : r
+          );
+        }
+        pushNotification(
+          `${order.sellerName} could not verify your UPI payment (UTR: ${order.upiTransactionRef || 'N/A'}) for "${order.resourceName}". Please contact the seller or retry.`,
+          order.buyerEmail
+        );
+        persistState();
+        broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
+        broadcastUpdate('resources');
+        return res.json({ ok: true, order, state: buildScopedStateForUser(actor) });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to confirm QR payment.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // Buyer notifies seller to upload their Payment QR Code
+  app.post('/api/payments/request-seller-qr', requireAuth, (req: AuthedRequest, res) => {
+    const buyer = req.authUser!;
+    const resourceId = String(req.body?.resourceId || '');
+    const resObj = campusState.resources.find((r) => r.id === resourceId);
+    if (!resObj) {
+      return res.status(404).json({ ok: false, error: 'Resource not found.' });
+    }
+    pushNotification(
+      `${buyer.name} wants to buy "${resObj.name}" online! Upload your Payment QR Code in Dashboard so buyers can scan & pay you directly.`,
+      resObj.sellerEmail
+    );
+    persistState();
+    broadcastUpdate('orders', [resObj.sellerEmail || '']);
+    return res.json({ ok: true });
   });
 
   app.post('/api/payments/orders/:orderId/cancel', requireAuth, (req: AuthedRequest, res) => {

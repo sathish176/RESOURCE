@@ -66,6 +66,7 @@ interface AddResourceInput {
   availabilityWindow?: string;
   deposit?: number;
   exchangeFor?: string;
+  sellerPaymentQr?: string;
 }
 
 interface RegisterInput {
@@ -96,10 +97,17 @@ export interface CreatePaymentOrderPayload {
 export interface CreatePaymentOrderResult {
   ok: boolean;
   reused?: boolean;
+  missingSellerQr?: boolean;
   missingGatewayConfig?: boolean;
   missingVars?: string[];
   error?: string;
   order?: PaymentOrder;
+  sellerQr?: {
+    qrImage?: string;
+    upiVpa?: string;
+    sellerName: string;
+    amountInr: number;
+  };
   razorpay?: {
     keyId: string;
     orderId: string;
@@ -207,6 +215,17 @@ interface AppContextValue {
     razorpay_payment_id: string;
     razorpay_signature: string;
   }) => Promise<{ ok: boolean; error?: string; order?: PaymentOrder; transaction?: CampusTransaction }>;
+  submitQrPaymentProof: (payload: {
+    orderId: string;
+    upiTransactionRef: string;
+    paymentProofImage?: string;
+  }) => Promise<{ ok: boolean; error?: string; order?: PaymentOrder }>;
+  confirmQrPayment: (payload: {
+    orderId: string;
+    confirmed: boolean;
+    note?: string;
+  }) => Promise<{ ok: boolean; error?: string; order?: PaymentOrder }>;
+  requestSellerQrUpload: (resourceId: string) => Promise<boolean>;
   cancelPaymentOrder: (orderId: string) => Promise<void>;
   failPaymentOrder: (orderId: string, reason: string) => Promise<void>;
   pollPaymentOrderStatus: (orderId: string) => Promise<{ ok: boolean; order?: PaymentOrder }>;
@@ -228,6 +247,12 @@ interface AppContextValue {
   saveSellerPayoutAccount: (
     input: SellerPayoutInput
   ) => Promise<{ ok: boolean; error?: string; payoutAccount?: SellerPayoutAccount }>;
+  saveSellerPaymentQr: (input: {
+    paymentQrImage?: string;
+    upiVpa?: string;
+    legalName?: string;
+    clearQr?: boolean;
+  }) => Promise<{ ok: boolean; error?: string; payoutAccount?: SellerPayoutAccount }>;
   submitNegotiation: (
     resource: ResourceItem,
     offeredPrice: number,
@@ -374,6 +399,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const fetchJsonWithRetry = useCallback(
+    async <T = Record<string, unknown>>(
+      input: RequestInfo | URL,
+      init: RequestInit = {},
+      retries = 2
+    ): Promise<{ res: Response | null; data: T | null; networkError?: string }> => {
+      let lastError = 'Connection interrupted. Please try again.';
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+          const res = await apiFetch(input, init);
+          const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+          if (res.status >= 502 && res.status <= 504 && attempt < retries) {
+            await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+            continue;
+          }
+          if (!contentType.includes('application/json')) {
+            if (attempt < retries) {
+              await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+              continue;
+            }
+            return {
+              res,
+              data: null,
+              networkError: `Unexpected server response (HTTP ${res.status}). Please refresh the page and try again.`,
+            };
+          }
+          const data = (await res.json()) as T;
+          return { res, data };
+        } catch (err) {
+          lastError =
+            err instanceof Error && err.message && !/failed to fetch/i.test(err.message)
+              ? err.message
+              : 'Server connection interrupted. Please retry.';
+          if (attempt < retries) {
+            await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+            continue;
+          }
+        }
+      }
+      return { res: null, data: null, networkError: lastError };
+    },
+    [apiFetch]
+  );
+
   const applyServerState = useCallback((serverState?: ScopedServerState) => {
     if (!serverState) return;
     if (serverState.metrics) setPublicMetrics(serverState.metrics);
@@ -410,6 +479,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         clearAuthLocal();
         return;
       }
+      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) return;
       const data = await res.json();
       if (res.ok && data?.ok && data?.state) {
         applyServerState(data.state);
@@ -424,15 +495,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     const initSession = async () => {
       try {
-        const res = await apiFetch('/api/auth/session');
-        const data = await res.json();
+        const { data } = await fetchJsonWithRetry<{
+          metrics?: PublicMetrics;
+          authenticated?: boolean;
+          user?: StudentUser | null;
+          token?: string | null;
+          state?: ScopedServerState;
+        }>('/api/auth/session', {}, 2);
         if (!active) return;
         if (data?.metrics) setPublicMetrics(data.metrics);
         if (data?.authenticated && data?.user) {
           if (data.token) authTokenRef.current = data.token;
           setUser(data.user);
           if (data.state) applyServerState(data.state);
-        } else {
+        } else if (data) {
           clearAuthLocal();
         }
       } catch {
@@ -446,7 +522,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [apiFetch, applyServerState, clearAuthLocal]);
+  }, [fetchJsonWithRetry, applyServerState, clearAuthLocal]);
 
   // Real-time WebSocket connection + public metrics sync
   useEffect(() => {
@@ -905,28 +981,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!requirePsgUser()) {
       return { ok: false, error: 'Please sign in with @psgitech.ac.in to initiate payment.' };
     }
-    try {
-      const res = await apiFetch('/api/payments/create-order', {
+    const { res, data, networkError } = await fetchJsonWithRetry<CreatePaymentOrderResult & { state?: ScopedServerState }>(
+      '/api/payments/create-order',
+      {
         method: 'POST',
         body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (data?.state) applyServerState(data.state);
-      if (!res.ok || !data?.ok) {
-        return {
-          ok: false,
-          missingGatewayConfig: Boolean(data?.missingGatewayConfig),
-          missingVars: Array.isArray(data?.missingVars) ? data.missingVars : undefined,
-          error: data?.error || 'Unable to initiate payment order.',
-        };
-      }
-      if (data.order?.status === 'Campus Handover') {
-        showToast(`${payload.actionType} confirmed via ${payload.paymentMethod}!`);
-      }
-      return data as CreatePaymentOrderResult;
-    } catch {
-      return { ok: false, error: 'Could not reach payment server. Please check connection and retry.' };
+      },
+      1
+    );
+    if (data?.state) applyServerState(data.state);
+    if (!res || !data) {
+      return { ok: false, error: networkError || 'Could not reach payment server. Please retry.' };
     }
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        missingSellerQr: Boolean(data.missingSellerQr),
+        missingGatewayConfig: Boolean(data.missingGatewayConfig),
+        missingVars: Array.isArray(data.missingVars) ? data.missingVars : undefined,
+        error: data.error || 'Unable to initiate payment order.',
+      };
+    }
+    if (data.order?.status === 'Campus Handover') {
+      showToast(`${payload.actionType} confirmed via ${payload.paymentMethod}!`);
+    }
+    return data;
   };
 
   const verifyRazorpayPayment = async (payload: {
@@ -949,6 +1028,88 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return { ok: true, order: data.order, transaction: data.transaction };
     } catch {
       return { ok: false, error: 'Network error verifying payment.' };
+    }
+  };
+
+  const submitQrPaymentProof = async (payload: {
+    orderId: string;
+    upiTransactionRef: string;
+    paymentProofImage?: string;
+  }): Promise<{ ok: boolean; error?: string; order?: PaymentOrder }> => {
+    if (!requirePsgUser()) {
+      return { ok: false, error: 'Please sign in first.' };
+    }
+    const { res, data, networkError } = await fetchJsonWithRetry<{
+      ok?: boolean;
+      error?: string;
+      order?: PaymentOrder;
+      state?: ScopedServerState;
+    }>('/api/payments/qr-submit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (data?.state) applyServerState(data.state);
+    if (!res || !data) {
+      return { ok: false, error: networkError || 'Network error submitting QR payment proof.' };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'Could not submit QR payment proof.' };
+    }
+    showToast('Payment proof sent to seller for confirmation!');
+    return { ok: true, order: data.order };
+  };
+
+  const confirmQrPayment = async (payload: {
+    orderId: string;
+    confirmed: boolean;
+    note?: string;
+  }): Promise<{ ok: boolean; error?: string; order?: PaymentOrder }> => {
+    if (!requirePsgUser()) {
+      return { ok: false, error: 'Please sign in first.' };
+    }
+    const { res, data, networkError } = await fetchJsonWithRetry<{
+      ok?: boolean;
+      error?: string;
+      order?: PaymentOrder;
+      state?: ScopedServerState;
+    }>('/api/payments/qr-confirm', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (data?.state) applyServerState(data.state);
+    if (!res || !data) {
+      const msg = networkError || 'Network error confirming QR payment.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+    if (!res.ok || !data.ok) {
+      const msg = data.error || 'Could not update QR payment status.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+    showToast(
+      payload.confirmed
+        ? 'Payment receipt confirmed! Order completed.'
+        : 'Marked payment not received and notified buyer.'
+    );
+    return { ok: true, order: data.order };
+  };
+
+  const requestSellerQrUpload = async (resourceId: string): Promise<boolean> => {
+    if (!requirePsgUser()) return false;
+    try {
+      const res = await apiFetch('/api/payments/request-seller-qr', {
+        method: 'POST',
+        body: JSON.stringify({ resourceId }),
+      });
+      if (res.ok) {
+        showToast('Notified the seller to upload their Payment QR Code!');
+        return true;
+      }
+      return false;
+    } catch {
+      showToast('Could not send notification right now.', 'error');
+      return false;
     }
   };
 
@@ -1036,9 +1197,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       resourceId: item.id,
       resourceName: item.name,
       sellerName: item.sellerName,
+      sellerEmail: item.sellerEmail,
       sellerDepartment: item.department,
       sellerRouteVerified: item.sellerRouteVerified,
       sellerPayoutConfigured: item.sellerPayoutConfigured,
+      sellerPaymentQr: item.sellerPaymentQr,
+      sellerUpiId: item.sellerUpiId,
       listedPriceInr: listedTotal,
       amountInr: finalAmount,
       paymentMethod: options?.paymentMethod || 'Google Pay (GPay)',
@@ -1052,6 +1216,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const closeQuickCheckout = () => setQuickCheckoutRequest(null);
+
+  const saveSellerPaymentQr = async (input: {
+    paymentQrImage?: string;
+    upiVpa?: string;
+    legalName?: string;
+    clearQr?: boolean;
+  }): Promise<{ ok: boolean; error?: string; payoutAccount?: SellerPayoutAccount }> => {
+    if (!requirePsgUser()) {
+      return { ok: false, error: 'Please sign in first.' };
+    }
+    const { res, data, networkError } = await fetchJsonWithRetry<{
+      ok?: boolean;
+      error?: string;
+      payoutAccount?: SellerPayoutAccount;
+      updatedUser?: StudentUser;
+      state?: ScopedServerState;
+    }>('/api/seller/payment-qr', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    if (!res || !data) {
+      const msg = networkError || 'Network error saving Payment QR Code.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+    if (!res.ok || !data.ok) {
+      const msg = data.error || 'Could not save Payment QR Code.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+    if (data.updatedUser) setUser(data.updatedUser);
+    if (data.state) applyServerState(data.state);
+    showToast(
+      input.clearQr
+        ? 'Payment QR Code removed.'
+        : 'Your Payment QR Code is saved! Buyers can now scan & pay you directly.'
+    );
+    return { ok: true, payoutAccount: data.payoutAccount };
+  };
 
   const saveSellerPayoutAccount = async (
     input: SellerPayoutInput
@@ -1075,7 +1278,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       showToast(
         data.payoutAccount?.routeVerified
           ? 'Seller payout account verified for Razorpay Route!'
-          : 'Seller payout bank details saved (masked). Check Route KYC status below.'
+          : data.payoutAccount?.paymentQrImage
+          ? 'Seller Payment QR Code & payout profile saved!'
+          : 'Seller payout bank details saved (masked).'
       );
       return { ok: true, payoutAccount: data.payoutAccount };
     } catch {
@@ -1460,7 +1665,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  // --- Auth Flows (No insecure local fallbacks) ---
+  // --- Auth Flows (Resilient fetch + no insecure local fallbacks) ---
   const registerAccount = async (form: RegisterInput): Promise<{ ok: boolean; error?: string }> => {
     if (!isPsgCollegeEmail(form.email)) {
       return {
@@ -1473,30 +1678,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: 'Password must be at least 6 characters long.' };
     }
 
-    try {
-      const res = await apiFetch('/api/auth/register', {
-        method: 'POST',
-        body: JSON.stringify(form),
-      });
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
-        return { ok: false, error: data?.error || 'Could not register account.' };
-      }
-      if (data.token) authTokenRef.current = data.token;
-      if (data.state) applyServerState(data.state);
-      const sessionUser: StudentUser = data.user;
-      setUser(sessionUser);
-      setAuthModalOpen(false);
-      const mainCreator = isMainCreatorEmail(cleanEmail);
-      showToast(
-        mainCreator
-          ? `Welcome Main Creator ${sessionUser.name}! Account created and full access unlocked.`
-          : `Account created! Welcome to RE:SOURCE PSG iTech, ${sessionUser.name}.`
-      );
-      return { ok: true };
-    } catch {
-      return { ok: false, error: 'Server unreachable. Please try again.' };
+    const { res, data, networkError } = await fetchJsonWithRetry<{
+      ok?: boolean;
+      error?: string;
+      token?: string;
+      user?: StudentUser;
+      state?: ScopedServerState;
+    }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(form),
+    });
+
+    if (!res || !data) {
+      return { ok: false, error: networkError || 'Unable to reach server during registration. Please retry.' };
     }
+    if (!res.ok || !data.ok || !data.user) {
+      return { ok: false, error: data.error || 'Could not register account.' };
+    }
+    if (data.token) authTokenRef.current = data.token;
+    if (data.state) applyServerState(data.state);
+    const sessionUser: StudentUser = data.user;
+    setUser(sessionUser);
+    setAuthModalOpen(false);
+    const mainCreator = isMainCreatorEmail(cleanEmail);
+    showToast(
+      mainCreator
+        ? `Welcome Main Creator ${sessionUser.name}! Account created and full access unlocked.`
+        : `Account created! Welcome to RE:SOURCE PSG iTech, ${sessionUser.name}.`
+    );
+    return { ok: true };
   };
 
   const loginWithPassword = async (
@@ -1511,25 +1721,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const cleanEmail = email.trim().toLowerCase();
 
-    try {
-      const res = await apiFetch('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ email: cleanEmail, password }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
-        return { ok: false, error: data?.error || 'Sign in failed.' };
-      }
-      if (data.token) authTokenRef.current = data.token;
-      if (data.state) applyServerState(data.state);
-      const sessionUser: StudentUser = data.user;
-      setUser(sessionUser);
-      setAuthModalOpen(false);
-      showToast(`Signed in as ${sessionUser.name} (${sessionUser.email}).`);
-      return { ok: true };
-    } catch {
-      return { ok: false, error: 'Server unreachable. Please try again.' };
+    const { res, data, networkError } = await fetchJsonWithRetry<{
+      ok?: boolean;
+      error?: string;
+      token?: string;
+      user?: StudentUser;
+      state?: ScopedServerState;
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email: cleanEmail, password }),
+    });
+
+    if (!res || !data) {
+      return { ok: false, error: networkError || 'Unable to reach server during sign-in. Please retry.' };
     }
+    if (!res.ok || !data.ok || !data.user) {
+      return { ok: false, error: data.error || 'Sign in failed.' };
+    }
+    if (data.token) authTokenRef.current = data.token;
+    if (data.state) applyServerState(data.state);
+    const sessionUser: StudentUser = data.user;
+    setUser(sessionUser);
+    setAuthModalOpen(false);
+    showToast(`Signed in as ${sessionUser.name} (${sessionUser.email}).`);
+    return { ok: true };
   };
 
   const requestPasswordReset = async (
@@ -1542,20 +1757,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
     }
     const cleanEmail = email.trim().toLowerCase();
-    try {
-      const res = await apiFetch('/api/auth/request-reset', {
-        method: 'POST',
-        body: JSON.stringify({ email: cleanEmail }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
-        return { ok: false, error: data?.error || 'Could not issue reset code.' };
-      }
-      showToast(`Verification code sent for ${cleanEmail}.`);
-      return { ok: true, code: data.code };
-    } catch {
-      return { ok: false, error: 'Unable to reach server for password reset.' };
+    const { res, data, networkError } = await fetchJsonWithRetry<{
+      ok?: boolean;
+      code?: string;
+      error?: string;
+    }>('/api/auth/request-reset', {
+      method: 'POST',
+      body: JSON.stringify({ email: cleanEmail }),
+    });
+    if (!res || !data) {
+      return { ok: false, error: networkError || 'Unable to reach server for password reset.' };
     }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'Could not issue reset code.' };
+    }
+    showToast(`Verification code sent for ${cleanEmail}.`);
+    return { ok: true, code: data.code };
   };
 
   const resetPasswordWithCode = async (
@@ -1567,20 +1784,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: 'New password must be at least 6 characters long.' };
     }
     const cleanEmail = email.trim().toLowerCase();
-    try {
-      const res = await apiFetch('/api/auth/reset-password', {
-        method: 'POST',
-        body: JSON.stringify({ email: cleanEmail, code: code.trim(), newPassword }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
-        return { ok: false, error: data?.error || 'Could not reset password.' };
-      }
-      showToast('Password updated successfully! You can now sign in with your new password.');
-      return { ok: true };
-    } catch {
-      return { ok: false, error: 'Unable to reach server to update password.' };
+    const { res, data, networkError } = await fetchJsonWithRetry<{
+      ok?: boolean;
+      error?: string;
+    }>('/api/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ email: cleanEmail, code: code.trim(), newPassword }),
+    });
+    if (!res || !data) {
+      return { ok: false, error: networkError || 'Unable to reach server to update password.' };
     }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'Could not reset password.' };
+    }
+    showToast('Password updated successfully! You can now sign in with your new password.');
+    return { ok: true };
   };
 
   const logoutUser = async () => {
@@ -1642,6 +1860,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         chargeDamageFine,
         createPaymentOrder,
         verifyRazorpayPayment,
+        submitQrPaymentProof,
+        confirmQrPayment,
+        requestSellerQrUpload,
         cancelPaymentOrder,
         failPaymentOrder,
         pollPaymentOrderStatus,
@@ -1649,6 +1870,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         openQuickCheckout,
         closeQuickCheckout,
         saveSellerPayoutAccount,
+        saveSellerPaymentQr,
         submitNegotiation,
         respondNegotiation,
         initiateMediation,

@@ -25,6 +25,7 @@ import {
   Crown,
   UserCheck,
   Award,
+  Loader2,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
@@ -997,9 +998,21 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
 
         <button
           type="submit"
-          className="w-full py-2.5 rounded-xl gradient-btn font-semibold text-white flex items-center justify-center gap-2"
+          disabled={submitting}
+          className="w-full py-2.5 rounded-xl gradient-btn font-semibold text-white flex items-center justify-center gap-2 disabled:opacity-65 cursor-pointer"
         >
-          {mode === 'login' ? (
+          {submitting ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin" />
+              {mode === 'login'
+                ? 'Signing In...'
+                : mode === 'register'
+                ? 'Creating Account...'
+                : resetCodeIssued
+                ? 'Updating Password...'
+                : 'Sending Code...'}
+            </>
+          ) : mode === 'login' ? (
             <>
               Sign In &amp; Enter Website <ArrowRight className="w-4 h-4" />
             </>
