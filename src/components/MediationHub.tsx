@@ -482,8 +482,6 @@ export default function MediationHub({
                           'PhonePe',
                           'Paytm',
                           'BHIM / Other UPI',
-                          'Credit / Debit Card',
-                          'Net Banking',
                           'Cash on Campus Handover',
                           'Mutual Deal (Settle with Owner)',
                         ] as PaymentMethod[]).map((m) => (

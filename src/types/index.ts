@@ -25,8 +25,6 @@ export type PaymentMethod =
   | 'PhonePe'
   | 'Paytm'
   | 'BHIM / Other UPI'
-  | 'Credit / Debit Card'
-  | 'Net Banking'
   | 'Cash on Campus Handover'
   | 'Mutual Deal (Settle with Owner)';
 
@@ -39,23 +37,14 @@ export interface DepartmentInfo {
   announcement: string;
 }
 
-export type SellerPayoutStatus =
-  | 'not_connected'
-  | 'pending_kyc'
-  | 'under_review'
-  | 'needs_clarification'
-  | 'activated';
+export type SellerPayoutStatus = 'not_connected' | 'upi_active' | 'qr_active';
 
 export interface SellerPayoutAccount {
   legalName: string;
-  bankAccountLast4?: string;
-  ifscCode?: string;
   upiVpa?: string;
   paymentQrImage?: string;
   qrUpdatedAt?: string;
-  razorpayAccountId?: string;
   status: SellerPayoutStatus;
-  routeVerified: boolean;
   lastCheckedAt?: string;
   statusNote?: string;
 }
@@ -126,8 +115,6 @@ export interface ResourceItem {
   sellerWhatsapp?: string;
   sellerRating: number;
   verified: boolean;
-  sellerRouteVerified?: boolean;
-  sellerPayoutConfigured?: boolean;
   sellerPaymentQr?: string;
   sellerUpiId?: string;
   sellerQrConfigured?: boolean;
@@ -234,31 +221,27 @@ export interface CommunityPost {
 export type PaymentGatewayStatus =
   | 'Created'
   | 'Pending'
-  | 'Pending Verification'
+  | 'Verification Pending'
   | 'Paid'
   | 'Failed'
   | 'Cancelled'
   | 'Timed Out'
   | 'Campus Handover';
 
-export type SettlementMode =
-  | 'seller_qr_direct'
-  | 'razorpay_route_transfer'
-  | 'marketplace_escrow'
-  | 'campus_handover';
+export type SettlementMode = 'seller_qr_direct' | 'campus_handover';
 
 export type SettlementStatus =
   | 'Pending'
-  | 'Awaiting Seller Confirmation'
+  | 'Verification Pending'
   | 'Confirmed by Seller'
-  | 'Transfer Initiated'
-  | 'Settled to Seller'
-  | 'Awaiting Seller KYC'
+  | 'Verified by Admin'
+  | 'Failed'
+  | 'Cancelled'
   | 'Campus Handover';
 
 export interface PaymentOrder {
   id: string;
-  gateway: 'seller_qr' | 'razorpay' | 'campus_handover';
+  gateway: 'seller_qr' | 'campus_handover';
   gatewayOrderId?: string;
   gatewayPaymentId?: string;
   sellerQrImage?: string;
@@ -267,6 +250,7 @@ export interface PaymentOrder {
   paymentProofImage?: string;
   qrConfirmedBySeller?: boolean;
   qrConfirmedAt?: string;
+  verifiedByEmail?: string;
   actionType: 'Purchase' | 'Rent' | 'Fine';
   resourceId: string;
   resourceName: string;
@@ -289,8 +273,6 @@ export interface PaymentOrder {
   settlementMode?: SettlementMode;
   settlementStatus?: SettlementStatus;
   settlementNote?: string;
-  razorpayAccountId?: string;
-  razorpayTransferId?: string;
   failureReason?: string;
   rentDuration?: string;
   rentReturnDate?: string;
@@ -332,8 +314,7 @@ export interface CampusTransaction {
   settlementMode?: SettlementMode;
   settlementStatus?: SettlementStatus;
   settlementNote?: string;
-  razorpayAccountId?: string;
-  razorpayTransferId?: string;
+  verifiedByEmail?: string;
   negotiationId?: string;
   status: string;
   borrowStatus?: BorrowLifecycleStatus;
@@ -511,8 +492,6 @@ export interface PaymentCheckoutRequest {
   sellerName?: string;
   sellerEmail?: string;
   sellerDepartment?: DepartmentCode;
-  sellerRouteVerified?: boolean;
-  sellerPayoutConfigured?: boolean;
   sellerPaymentQr?: string;
   sellerUpiId?: string;
   listedPriceInr?: number;
@@ -529,10 +508,8 @@ export interface PaymentCheckoutRequest {
 
 export interface SellerPayoutInput {
   legalName: string;
-  bankAccountNumber?: string;
-  ifscCode?: string;
   upiVpa?: string;
   paymentQrImage?: string;
-  razorpayAccountId?: string;
+  clearQr?: boolean;
 }
 

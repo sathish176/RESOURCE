@@ -149,8 +149,6 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
       sellerName: liveItem.sellerName,
       sellerEmail: liveItem.sellerEmail,
       sellerDepartment: liveItem.department,
-      sellerRouteVerified: liveItem.sellerRouteVerified,
-      sellerPayoutConfigured: liveItem.sellerPayoutConfigured,
       sellerPaymentQr: liveItem.sellerPaymentQr,
       sellerUpiId: liveItem.sellerUpiId,
       listedPriceInr: listedCheckoutAmount,

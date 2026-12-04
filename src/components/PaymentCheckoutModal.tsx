@@ -1,61 +1,27 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import QRCode from 'qrcode';
 import {
   X,
   ShieldCheck,
-  Wallet,
   Smartphone,
-  CreditCard,
-  Landmark,
   CheckCircle2,
   AlertCircle,
   Loader2,
   Clock,
   RefreshCw,
   Handshake,
-  BadgeCheck,
-  Info,
   RotateCcw,
   QrCode,
   Download,
   Copy,
   Upload,
-  ExternalLink,
   BellRing,
+  XCircle,
 } from 'lucide-react';
 import { useApp, type CreatePaymentOrderResult } from '../context/AppContext';
 import type { PaymentCheckoutRequest, PaymentMethod, PaymentOrder } from '../types';
 
 export type { PaymentCheckoutRequest };
-
-interface RazorpayWindow extends Window {
-  Razorpay?: new (options: Record<string, unknown>) => {
-    open: () => void;
-    on: (event: string, handler: (resp: { error?: { description?: string; reason?: string } }) => void) => void;
-  };
-}
-
-function loadRazorpayScript(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const win = window as RazorpayWindow;
-    if (win.Razorpay) {
-      resolve(true);
-      return;
-    }
-    const existing = document.querySelector('script[src="https://checkout.razorpay.com/v1/checkout.js"]');
-    if (existing) {
-      existing.addEventListener('load', () => resolve(Boolean((window as RazorpayWindow).Razorpay)));
-      existing.addEventListener('error', () => resolve(false));
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-    script.async = true;
-    script.onload = () => resolve(Boolean((window as RazorpayWindow).Razorpay));
-    script.onerror = () => resolve(false);
-    document.body.appendChild(script);
-  });
-}
 
 function compressProofImage(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -87,33 +53,11 @@ function compressProofImage(file: File): Promise<string> {
 const UPI_APPS: Array<{
   method: PaymentMethod;
   shortName: string;
-  subtitle: string;
-  accent: string;
 }> = [
-  {
-    method: 'Google Pay (GPay)',
-    shortName: 'Google Pay',
-    subtitle: 'Scan Seller QR / UPI',
-    accent: 'border-teal-400/50 text-teal-200',
-  },
-  {
-    method: 'PhonePe',
-    shortName: 'PhonePe',
-    subtitle: 'Scan Seller QR / UPI',
-    accent: 'border-purple-400/50 text-purple-200',
-  },
-  {
-    method: 'Paytm',
-    shortName: 'Paytm',
-    subtitle: 'Scan Seller QR / UPI',
-    accent: 'border-cyan-400/50 text-cyan-200',
-  },
-  {
-    method: 'BHIM / Other UPI',
-    shortName: 'Any UPI / QR',
-    subtitle: 'BHIM, Amazon, Bank UPI',
-    accent: 'border-indigo-400/50 text-indigo-200',
-  },
+  { method: 'Google Pay (GPay)', shortName: 'Google Pay' },
+  { method: 'PhonePe', shortName: 'PhonePe' },
+  { method: 'Paytm', shortName: 'Paytm' },
+  { method: 'BHIM / Other UPI', shortName: 'Any UPI App' },
 ];
 
 function isUpiMethod(method: PaymentMethod): boolean {
@@ -138,11 +82,9 @@ export default function PaymentCheckoutModal({
     user,
     resources,
     createPaymentOrder,
-    verifyRazorpayPayment,
     submitQrPaymentProof,
     requestSellerQrUpload,
     cancelPaymentOrder,
-    failPaymentOrder,
     pollPaymentOrderStatus,
     showToast,
   } = useApp();
@@ -157,225 +99,58 @@ export default function PaymentCheckoutModal({
     | 'initiating'
     | 'qr_scan'
     | 'submitting_proof'
-    | 'pending_verification'
+    | 'verification_pending'
     | 'qr_missing'
-    | 'pending'
-    | 'verifying'
     | 'paid'
     | 'failed'
     | 'cancelled'
     | 'timed_out'
-    | 'config_needed'
   >('ready');
   const [activeOrder, setActiveOrder] = useState<PaymentOrder | null>(null);
   const [sellerQrInfo, setSellerQrInfo] = useState<CreatePaymentOrderResult['sellerQr'] | null>(null);
   const [generatedQrDataUrl, setGeneratedQrDataUrl] = useState<string>('');
+  const [qrViewMode, setQrViewMode] = useState<'dynamic' | 'uploaded'>('dynamic');
   const [upiRefInput, setUpiRefInput] = useState('');
   const [proofImage, setProofImage] = useState<string>('');
   const [notifiedSellerQr, setNotifiedSellerQr] = useState(false);
-  const [rzpPayload, setRzpPayload] = useState<CreatePaymentOrderResult['razorpay'] | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
-  const [missingVars, setMissingVars] = useState<string[]>([]);
   const [secondsLeft, setSecondsLeft] = useState<number>(0);
+
+  const autoInitiatedKeyRef = useRef<string>('');
 
   const matchedResource = request ? resources.find((r) => r.id === request.resourceId) : undefined;
   const sellerName = request?.sellerName || matchedResource?.sellerName || 'Campus Seller';
   const sellerDept = request?.sellerDepartment || matchedResource?.department;
-  const sellerRouteVerified = request?.sellerRouteVerified ?? Boolean(matchedResource?.sellerRouteVerified);
   const preknownSellerQr = request?.sellerPaymentQr || matchedResource?.sellerPaymentQr;
   const preknownSellerUpi = request?.sellerUpiId || matchedResource?.sellerUpiId;
-  const sellerHasQr = Boolean(preknownSellerQr || preknownSellerUpi);
 
   const effectiveInitialPhone = (request?.buyerPhone ?? user?.phone ?? '').trim();
   const effectiveInitialWa = (request?.buyerWhatsapp ?? user?.whatsapp ?? effectiveInitialPhone).trim();
-  const needsContactInput = Boolean(request && request.actionType !== 'Fine' && (!effectiveInitialPhone || !effectiveInitialWa));
-
-  useEffect(() => {
-    if (request) {
-      setSelectedMethod(request.paymentMethod || 'Google Pay (GPay)');
-      setPhoneInput((request.buyerPhone ?? user?.phone ?? '').trim());
-      setWhatsappInput((request.buyerWhatsapp ?? user?.whatsapp ?? user?.phone ?? '').trim());
-      setPhase('ready');
-      setActiveOrder(null);
-      setSellerQrInfo(null);
-      setGeneratedQrDataUrl('');
-      setUpiRefInput('');
-      setProofImage('');
-      setNotifiedSellerQr(false);
-      setRzpPayload(null);
-      setErrorMsg('');
-      setMissingVars([]);
-      setSecondsLeft(0);
-    }
-  }, [request, user?.phone, user?.whatsapp]);
-
-  // Generate fallback scannable QR image only if seller saved UPI ID without uploading a QR image
-  useEffect(() => {
-    let active = true;
-    const upiId = sellerQrInfo?.upiVpa || activeOrder?.sellerUpiId;
-    const uploadedQr = sellerQrInfo?.qrImage || activeOrder?.sellerQrImage;
-    if (phase === 'qr_scan' && !uploadedQr && upiId && request) {
-      const upiUri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(
-        sellerName
-      )}&am=${encodeURIComponent(String(activeOrder?.amountInr || request.amountInr))}&cu=INR&tn=${encodeURIComponent(
-        `RE:SOURCE ${request.resourceName.slice(0, 32)}`
-      )}`;
-      QRCode.toDataURL(upiUri, { width: 260, margin: 2 })
-        .then((url) => {
-          if (active) setGeneratedQrDataUrl(url);
-        })
-        .catch(() => {
-          if (active) setGeneratedQrDataUrl('');
-        });
-    }
-    return () => {
-      active = false;
-    };
-  }, [phase, sellerQrInfo, activeOrder, sellerName, request]);
-
-  useEffect(() => {
-    if (!activeOrder || (phase !== 'pending' && phase !== 'verifying' && phase !== 'qr_scan')) return;
-    const updateTimer = () => {
-      const rem = Math.max(0, Math.floor((activeOrder.expiresAt - Date.now()) / 1000));
-      setSecondsLeft(rem);
-      if (rem === 0 && (phase === 'pending' || phase === 'qr_scan')) {
-        setPhase('timed_out');
-        setErrorMsg('Payment session timed out. Please retry.');
-      }
-    };
-    updateTimer();
-    const id = window.setInterval(updateTimer, 1000);
-    return () => window.clearInterval(id);
-  }, [activeOrder, phase]);
-
-  const openRazorpayGateway = useCallback(
-    async (order: PaymentOrder, rzp: NonNullable<CreatePaymentOrderResult['razorpay']>) => {
-      const loaded = await loadRazorpayScript();
-      const RazorpayCtor = (window as RazorpayWindow).Razorpay;
-      if (!loaded || !RazorpayCtor) {
-        setPhase('pending');
-        setErrorMsg(
-          'Could not load Razorpay Checkout (check network or ad-blocker), then click Retry Payment Window below.'
-        );
-        return;
-      }
-
-      const displayConfig = isUpiMethod(selectedMethod)
-        ? {
-            blocks: {
-              upi: {
-                name: `Pay via ${selectedMethod}`,
-                instruments: [{ method: 'upi' }],
-              },
-            },
-            sequence: ['block.upi'],
-            preferences: { show_default_blocks: true },
-          }
-        : selectedMethod === 'Credit / Debit Card'
-        ? {
-            blocks: {
-              card: { name: 'Credit / Debit Card', instruments: [{ method: 'card' }] },
-            },
-            sequence: ['block.card'],
-            preferences: { show_default_blocks: true },
-          }
-        : selectedMethod === 'Net Banking'
-        ? {
-            blocks: {
-              netbanking: { name: 'Net Banking', instruments: [{ method: 'netbanking' }] },
-            },
-            sequence: ['block.netbanking'],
-            preferences: { show_default_blocks: true },
-          }
-        : {
-            preferences: { show_default_blocks: true },
-          };
-
-      const instance = new RazorpayCtor({
-        key: rzp.keyId,
-        amount: rzp.amount,
-        currency: rzp.currency,
-        name: rzp.name,
-        description: rzp.description,
-        order_id: rzp.orderId,
-        prefill: {
-          ...rzp.prefill,
-          ...(isUpiMethod(selectedMethod) ? { method: 'upi' } : {}),
-        },
-        config: {
-          display: displayConfig,
-        },
-        notes: {
-          selectedMethod,
-          localOrderId: order.id,
-        },
-        theme: { color: '#7C3AED' },
-        handler: async (response: {
-          razorpay_order_id?: string;
-          razorpay_payment_id?: string;
-          razorpay_signature?: string;
-        }) => {
-          setPhase('verifying');
-          setErrorMsg('');
-          const verifyRes = await verifyRazorpayPayment({
-            orderId: order.id,
-            razorpay_order_id: String(response.razorpay_order_id || ''),
-            razorpay_payment_id: String(response.razorpay_payment_id || ''),
-            razorpay_signature: String(response.razorpay_signature || ''),
-          });
-          if (!verifyRes.ok) {
-            setPhase('failed');
-            setErrorMsg(verifyRes.error || 'Payment verification failed at server.');
-            return;
-          }
-          if (verifyRes.order) setActiveOrder(verifyRes.order);
-          setPhase('paid');
-          onSuccess?.(verifyRes.transaction?.id || verifyRes.order?.transactionId);
-        },
-        modal: {
-          ondismiss: () => {
-            setPhase((curr) => (curr === 'paid' || curr === 'verifying' ? curr : 'pending'));
-          },
-        },
-      });
-
-      instance.on('payment.failed', (resp) => {
-        const reason = resp?.error?.description || resp?.error?.reason || 'Payment failed or declined by bank.';
-        void failPaymentOrder(order.id, reason);
-        setPhase('failed');
-        setErrorMsg(reason);
-      });
-
-      instance.open();
-    },
-    [selectedMethod, verifyRazorpayPayment, failPaymentOrder, onSuccess]
+  const needsContactInput = Boolean(
+    request && request.actionType !== 'Fine' && (!effectiveInitialPhone || !effectiveInitialWa)
   );
 
-  if (!request) return null;
-
-  const isOfflineMethod =
-    selectedMethod === 'Cash on Campus Handover' || selectedMethod === 'Mutual Deal (Settle with Owner)';
-  const showNegotiatedBadge =
-    Boolean(request.negotiationId) &&
-    typeof request.listedPriceInr === 'number' &&
-    request.listedPriceInr !== request.amountInr;
-
-  const handleInitiatePayment = async () => {
-    const cleanPhone = phoneInput.trim();
-    const cleanWa = (whatsappInput || phoneInput).trim();
+  const runInitiateOrder = async (
+    methodOverride?: PaymentMethod,
+    phoneOverride?: string,
+    waOverride?: string
+  ) => {
+    if (!request) return;
+    const methodToUse = methodOverride || selectedMethod;
+    const cleanPhone = (phoneOverride ?? phoneInput).trim();
+    const cleanWa = ((waOverride ?? whatsappInput) || cleanPhone).trim();
     if (request.actionType !== 'Fine' && (!cleanPhone || !cleanWa)) {
-      showToast('Enter your Phone & WhatsApp number so the seller can coordinate handover.', 'error');
+      showToast('Enter your Phone & WhatsApp number so the seller can coordinate pickup.', 'error');
       return;
     }
 
     setPhase('initiating');
     setErrorMsg('');
-    setMissingVars([]);
 
     const res = await createPaymentOrder({
       actionType: request.actionType,
       resourceId: request.resourceId,
-      paymentMethod: selectedMethod,
+      paymentMethod: methodToUse,
       negotiationId: request.negotiationId,
       fineTxId: request.fineTxId,
       rentWeeks: request.rentWeeks,
@@ -390,12 +165,8 @@ export default function PaymentCheckoutModal({
         setPhase('qr_missing');
         setErrorMsg(
           res.error ||
-            `${sellerName} hasn't uploaded a Payment QR Code yet. Notify ${sellerName} or switch to Campus Cash Handover.`
+            `${sellerName} hasn't added their UPI ID or Payment QR Code yet. Notify ${sellerName} or use Campus Handover.`
         );
-      } else if (res.missingGatewayConfig) {
-        setPhase('config_needed');
-        setMissingVars(res.missingVars || ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET']);
-        setErrorMsg(res.error || 'Online Card/NetBanking gateway credentials are not configured yet.');
       } else {
         setPhase('failed');
         setErrorMsg(res.error || 'Unable to start payment.');
@@ -410,41 +181,126 @@ export default function PaymentCheckoutModal({
         onSuccess?.(res.order.transactionId);
         return;
       }
-      if (res.order.status === 'Pending Verification') {
+      if (res.order.status === 'Verification Pending') {
         setUpiRefInput(res.order.upiTransactionRef || '');
-        setPhase('pending_verification');
+        setPhase('verification_pending');
+        return;
+      }
+      if (res.order.status === 'Failed') {
+        setPhase('failed');
+        setErrorMsg(res.order.failureReason || 'Payment verification failed. Please retry.');
         return;
       }
       if (res.order.gateway === 'seller_qr' || res.sellerQr) {
-        setSellerQrInfo(
-          res.sellerQr || {
-            qrImage: res.order.sellerQrImage,
-            upiVpa: res.order.sellerUpiId,
-            sellerName,
-            amountInr: res.order.amountInr,
-          }
-        );
+        const info = res.sellerQr || {
+          qrImage: res.order.sellerQrImage,
+          upiVpa: res.order.sellerUpiId,
+          sellerName,
+          amountInr: res.order.amountInr,
+        };
+        setSellerQrInfo(info);
+        setQrViewMode(info.upiVpa ? 'dynamic' : 'uploaded');
         setPhase('qr_scan');
         return;
       }
     }
 
-    if (res.order && res.razorpay) {
-      setRzpPayload(res.razorpay);
-      setPhase('pending');
-      await openRazorpayGateway(res.order, res.razorpay);
-    } else {
-      setPhase('failed');
-      setErrorMsg('Gateway order response was incomplete.');
-    }
+    setPhase('failed');
+    setErrorMsg('Payment order response was incomplete.');
   };
+
+  useEffect(() => {
+    if (!request) {
+      autoInitiatedKeyRef.current = '';
+      return;
+    }
+
+    const initialMethod =
+      request.paymentMethod && (isUpiMethod(request.paymentMethod) || request.paymentMethod === 'Cash on Campus Handover' || request.paymentMethod === 'Mutual Deal (Settle with Owner)')
+        ? request.paymentMethod
+        : 'Google Pay (GPay)';
+
+    setSelectedMethod(initialMethod);
+    setPhoneInput((request.buyerPhone ?? user?.phone ?? '').trim());
+    setWhatsappInput((request.buyerWhatsapp ?? user?.whatsapp ?? user?.phone ?? '').trim());
+    setPhase('ready');
+    setActiveOrder(null);
+    setSellerQrInfo(null);
+    setGeneratedQrDataUrl('');
+    setUpiRefInput('');
+    setProofImage('');
+    setNotifiedSellerQr(false);
+    setErrorMsg('');
+    setSecondsLeft(0);
+
+    const requestKey = `${request.actionType}|${request.resourceId}|${request.amountInr}|${request.negotiationId || ''}|${request.fineTxId || ''}`;
+    if (
+      autoInitiatedKeyRef.current !== requestKey &&
+      !needsContactInput &&
+      isUpiMethod(initialMethod)
+    ) {
+      autoInitiatedKeyRef.current = requestKey;
+      void runInitiateOrder(initialMethod, effectiveInitialPhone, effectiveInitialWa);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request]);
+
+  // Generate dynamic exact-amount UPI QR code whenever seller has a verified UPI ID
+  useEffect(() => {
+    let active = true;
+    const upiId = sellerQrInfo?.upiVpa || activeOrder?.sellerUpiId;
+    const amountVal = activeOrder?.amountInr || request?.amountInr || 0;
+    if ((phase === 'qr_scan' || phase === 'submitting_proof') && upiId && request && amountVal > 0) {
+      const upiUri =
+        sellerQrInfo?.upiUri ||
+        `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(
+          sellerName
+        )}&am=${encodeURIComponent(amountVal.toFixed(2))}&cu=INR&tr=${encodeURIComponent(
+          activeOrder?.id || 'ORDER'
+        )}&tn=${encodeURIComponent(`RE:SOURCE ${request.resourceName.slice(0, 32)}`)}`;
+      QRCode.toDataURL(upiUri, { width: 280, margin: 2 })
+        .then((url) => {
+          if (active) setGeneratedQrDataUrl(url);
+        })
+        .catch(() => {
+          if (active) setGeneratedQrDataUrl('');
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, [phase, sellerQrInfo, activeOrder, sellerName, request]);
+
+  useEffect(() => {
+    if (!activeOrder || phase !== 'qr_scan') return;
+    const updateTimer = () => {
+      const rem = Math.max(0, Math.floor((activeOrder.expiresAt - Date.now()) / 1000));
+      setSecondsLeft(rem);
+      if (rem === 0) {
+        setPhase('timed_out');
+        setErrorMsg('QR checkout session timed out. Click Try Again to generate a fresh order.');
+      }
+    };
+    updateTimer();
+    const id = window.setInterval(updateTimer, 1000);
+    return () => window.clearInterval(id);
+  }, [activeOrder, phase]);
+
+  if (!request) return null;
+
+  const isOfflineMethod =
+    selectedMethod === 'Cash on Campus Handover' || selectedMethod === 'Mutual Deal (Settle with Owner)';
+  const showNegotiatedBadge =
+    Boolean(request.negotiationId) &&
+    typeof request.listedPriceInr === 'number' &&
+    request.listedPriceInr !== request.amountInr;
 
   const handleSubmitQrProof = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeOrder) return;
     const cleanRef = upiRefInput.trim().replace(/\s+/g, '');
     if (cleanRef.length < 6) {
-      setErrorMsg('Enter your UPI Transaction ID / UTR number (at least 6 characters from GPay/PhonePe/Paytm).');
+      setErrorMsg('Enter your UPI Transaction ID / UTR / RRN number (at least 6 characters from your UPI app).');
       return;
     }
     setPhase('submitting_proof');
@@ -453,14 +309,15 @@ export default function PaymentCheckoutModal({
       orderId: activeOrder.id,
       upiTransactionRef: cleanRef,
       paymentProofImage: proofImage || undefined,
+      paymentMethod: isUpiMethod(selectedMethod) ? selectedMethod : 'BHIM / Other UPI',
     });
     if (!res.ok) {
       setPhase('qr_scan');
-      setErrorMsg(res.error || 'Could not submit payment proof.');
+      setErrorMsg(res.error || 'Could not submit payment reference.');
       return;
     }
     if (res.order) setActiveOrder(res.order);
-    setPhase('pending_verification');
+    setPhase('verification_pending');
   };
 
   const handleProofUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -483,25 +340,35 @@ export default function PaymentCheckoutModal({
       setActiveOrder(statusRes.order);
       if (statusRes.order.status === 'Paid') {
         setPhase('paid');
-        showToast('Payment confirmed!');
+        showToast('Payment verified & Paid!');
         onSuccess?.(statusRes.order.transactionId);
       } else if (statusRes.order.status === 'Timed Out') {
         setPhase('timed_out');
         setErrorMsg('Order timed out.');
       } else if (statusRes.order.status === 'Failed') {
         setPhase('failed');
-        setErrorMsg(statusRes.order.failureReason || 'Payment failed.');
+        setErrorMsg(statusRes.order.failureReason || 'Payment verification failed.');
+      } else if (statusRes.order.status === 'Cancelled') {
+        setPhase('cancelled');
+        setErrorMsg('Order was cancelled.');
       } else {
-        showToast(`Current order status: ${statusRes.order.status}`);
+        showToast(`Current payment status: ${statusRes.order.status}`);
       }
     }
   };
 
   const handleCancelOrder = async () => {
-    if (activeOrder && activeOrder.status !== 'Paid' && activeOrder.status !== 'Pending Verification') {
+    if (activeOrder && activeOrder.status !== 'Paid' && activeOrder.status !== 'Cancelled') {
       await cancelPaymentOrder(activeOrder.id);
     }
     setPhase('cancelled');
+    onClose();
+  };
+
+  const handleCloseModal = () => {
+    if (activeOrder && (activeOrder.status === 'Pending' || activeOrder.status === 'Created')) {
+      void cancelPaymentOrder(activeOrder.id);
+    }
     onClose();
   };
 
@@ -512,22 +379,20 @@ export default function PaymentCheckoutModal({
       ? 'Mutual Deal (Settle with Owner)'
       : 'Cash on Campus Handover';
 
-  const displayedQrSrc = sellerQrInfo?.qrImage || activeOrder?.sellerQrImage || generatedQrDataUrl;
+  const uploadedQrSrc = sellerQrInfo?.qrImage || activeOrder?.sellerQrImage || preknownSellerQr;
   const displayedUpiId = sellerQrInfo?.upiVpa || activeOrder?.sellerUpiId || preknownSellerUpi;
-  const upiDeepLink = displayedUpiId
-    ? `upi://pay?pa=${encodeURIComponent(displayedUpiId)}&pn=${encodeURIComponent(
-        sellerName
-      )}&am=${encodeURIComponent(String(activeOrder?.amountInr || request.amountInr))}&cu=INR&tn=${encodeURIComponent(
-        `RE:SOURCE ${request.resourceName.slice(0, 32)}`
-      )}`
-    : '';
+  const displayedQrSrc =
+    qrViewMode === 'dynamic' && generatedQrDataUrl
+      ? generatedQrDataUrl
+      : uploadedQrSrc || generatedQrDataUrl;
+  const payableAmount = activeOrder?.amountInr || request.amountInr;
 
   return (
     <div className="fixed inset-0 z-[60] bg-black/85 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto">
       <div className="w-full sm:max-w-lg glass-card-strong rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 border border-teal-400/35 shadow-2xl space-y-4 relative max-h-[94vh] overflow-y-auto">
         <button
           type="button"
-          onClick={handleCancelOrder}
+          onClick={handleCloseModal}
           className="absolute top-4 right-4 p-2 rounded-full bg-white/10 hover:bg-rose-500/30 text-slate-200"
           aria-label="Close checkout"
         >
@@ -537,7 +402,7 @@ export default function PaymentCheckoutModal({
         {/* Simple Product + Seller + Final Price Summary */}
         <div className="space-y-2 pr-8">
           <p className="text-[11px] font-bold uppercase tracking-wider text-teal-300 flex items-center gap-1.5">
-            <ShieldCheck className="w-4 h-4" /> Fast Student Checkout · {request.actionType}
+            <ShieldCheck className="w-4 h-4" /> Direct UPI QR Checkout · {request.actionType}
           </p>
           <h2 className="text-lg sm:text-xl font-black text-white leading-snug">{request.resourceName}</h2>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-2 border-b border-white/10">
@@ -558,45 +423,29 @@ export default function PaymentCheckoutModal({
                 </span>
               )}
               <span className="text-2xl sm:text-3xl font-black text-teal-300">
-                ₹{request.amountInr.toLocaleString('en-IN')}
+                ₹{payableAmount.toLocaleString('en-IN')}
               </span>
             </div>
           </div>
 
-          {/* Transparent Seller Settlement Info */}
-          <div
-            className={`px-3 py-2 rounded-xl border text-[11px] flex items-start gap-2 ${
-              sellerHasQr || sellerRouteVerified
-                ? 'bg-teal-500/10 border-teal-400/35 text-teal-100'
-                : 'bg-purple-500/10 border-purple-400/25 text-slate-200'
-            }`}
-          >
-            {sellerHasQr ? (
-              <QrCode className="w-4 h-4 text-teal-300 shrink-0 mt-0.5" />
-            ) : sellerRouteVerified ? (
-              <BadgeCheck className="w-4 h-4 text-teal-300 shrink-0 mt-0.5" />
-            ) : (
-              <Info className="w-4 h-4 text-purple-300 shrink-0 mt-0.5" />
-            )}
+          <div className="px-3 py-2 rounded-xl border bg-teal-500/10 border-teal-400/35 text-[11px] text-teal-100 flex items-start gap-2">
+            <QrCode className="w-4 h-4 text-teal-300 shrink-0 mt-0.5" />
             <span>
-              {sellerHasQr
-                ? `Direct Scan & Pay to ${sellerName}'s uploaded Payment QR Code — money goes straight to the seller.`
-                : sellerRouteVerified
-                ? `Direct Seller Settlement via Razorpay Route -> ${sellerName}.`
-                : `Pay ${sellerName} directly once they upload their UPI QR Code, or pay via Campus Handover.`}
+              Pay <strong>₹{payableAmount.toLocaleString('en-IN')}</strong> directly to{' '}
+              <strong>{sellerName}</strong> via any UPI app (GPay, PhonePe, Paytm, BHIM), then submit your UTR/RRN for seller or admin verification.
             </span>
           </div>
         </div>
 
-        {/* Minimal Contact Inputs — ONLY shown if Phone or WhatsApp wasn't already saved on profile */}
+        {/* Contact Info — shown only if Phone/WhatsApp not yet on profile */}
         {needsContactInput &&
           phase !== 'paid' &&
-          phase !== 'pending_verification' &&
+          phase !== 'verification_pending' &&
           phase !== 'qr_scan' &&
           phase !== 'submitting_proof' && (
             <div className="p-3 rounded-2xl bg-[#0A081C] border border-purple-400/25 space-y-2 text-xs">
               <p className="font-semibold text-purple-200">
-                Quick Contact Info (saved to your profile for {sellerName} to coordinate pickup)
+                Contact Info (for {sellerName} to coordinate campus handover)
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <input
@@ -617,126 +466,96 @@ export default function PaymentCheckoutModal({
             </div>
           )}
 
-        {/* Mobile-Friendly UPI & Method Selection */}
-        {phase !== 'paid' &&
-          phase !== 'pending_verification' &&
-          phase !== 'qr_scan' &&
-          phase !== 'submitting_proof' && (
-            <div className="space-y-3">
-              <div>
-                <p className="text-xs font-bold text-purple-200 mb-2 flex items-center gap-1.5">
-                  <Smartphone className="w-3.5 h-3.5 text-teal-300" /> Pay via Seller QR Code (Any UPI App)
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  {UPI_APPS.map((app) => {
-                    const active = selectedMethod === app.method;
-                    return (
-                      <button
-                        type="button"
-                        key={app.method}
-                        disabled={phase === 'initiating' || phase === 'verifying'}
-                        onClick={() => {
-                          setSelectedMethod(app.method);
-                          if (
-                            phase === 'config_needed' ||
-                            phase === 'qr_missing' ||
-                            phase === 'failed' ||
-                            phase === 'timed_out'
-                          ) {
-                            setPhase('ready');
-                            setErrorMsg('');
-                          }
-                        }}
-                        className={`p-3 rounded-2xl border text-left transition min-h-[58px] flex flex-col justify-center ${
-                          active
-                            ? 'bg-teal-500/20 border-teal-400 text-white shadow-lg shadow-teal-500/10'
-                            : `bg-[#0A081C] border-white/10 text-slate-200 hover:${app.accent}`
-                        }`}
-                      >
-                        <span className="text-sm font-extrabold leading-tight">{app.shortName}</span>
-                        <span className="text-[10px] text-slate-400 mt-0.5">{app.subtitle}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+        {/* Loading State when auto-generating QR order */}
+        {phase === 'initiating' && (
+          <div className="p-6 rounded-2xl bg-[#0A081C] border border-teal-400/30 text-center space-y-2">
+            <Loader2 className="w-7 h-7 animate-spin text-teal-300 mx-auto" />
+            <p className="text-xs font-bold text-slate-200">Loading {sellerName}&apos;s UPI QR Code...</p>
+          </div>
+        )}
 
-              <div>
-                <p className="text-[11px] font-semibold text-slate-400 mb-1.5">Other Options</p>
-                <div className="grid grid-cols-3 gap-2 text-xs">
+        {/* Payment Method Selection (only when in ready / failed / timed_out) */}
+        {(phase === 'ready' || phase === 'failed' || phase === 'timed_out') && (
+          <div className="space-y-2.5">
+            <p className="text-xs font-bold text-purple-200 flex items-center gap-1.5">
+              <Smartphone className="w-3.5 h-3.5 text-teal-300" /> Choose Payment Option
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              {UPI_APPS.map((app) => {
+                const active = selectedMethod === app.method;
+                return (
                   <button
                     type="button"
-                    disabled={phase === 'initiating' || phase === 'verifying'}
+                    key={app.method}
                     onClick={() => {
-                      setSelectedMethod('Credit / Debit Card');
-                      if (phase === 'config_needed' || phase === 'qr_missing' || phase === 'failed') {
-                        setPhase('ready');
-                        setErrorMsg('');
-                      }
+                      setSelectedMethod(app.method);
+                      setPhase('ready');
+                      setErrorMsg('');
                     }}
-                    className={`p-2.5 rounded-xl border text-center transition flex flex-col items-center gap-1 ${
-                      selectedMethod === 'Credit / Debit Card'
-                        ? 'bg-purple-500/25 border-purple-400 text-white font-bold'
-                        : 'bg-[#0A081C] border-white/10 text-slate-300 hover:border-white/25'
+                    className={`p-3 rounded-2xl border text-left transition min-h-[54px] flex flex-col justify-center ${
+                      active
+                        ? 'bg-teal-500/20 border-teal-400 text-white'
+                        : 'bg-[#0A081C] border-white/10 text-slate-200 hover:border-teal-400/40'
                     }`}
                   >
-                    <CreditCard className="w-4 h-4 text-purple-300" />
-                    <span className="text-[11px]">Card</span>
+                    <span className="text-xs sm:text-sm font-extrabold leading-tight">{app.shortName}</span>
+                    <span className="text-[10px] text-slate-400">UPI QR Code</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={phase === 'initiating' || phase === 'verifying'}
-                    onClick={() => {
-                      setSelectedMethod('Net Banking');
-                      if (phase === 'config_needed' || phase === 'qr_missing' || phase === 'failed') {
-                        setPhase('ready');
-                        setErrorMsg('');
-                      }
-                    }}
-                    className={`p-2.5 rounded-xl border text-center transition flex flex-col items-center gap-1 ${
-                      selectedMethod === 'Net Banking'
-                        ? 'bg-cyan-500/25 border-cyan-400 text-white font-bold'
-                        : 'bg-[#0A081C] border-white/10 text-slate-300 hover:border-white/25'
-                    }`}
-                  >
-                    <Landmark className="w-4 h-4 text-cyan-300" />
-                    <span className="text-[11px]">NetBanking</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={phase === 'initiating' || phase === 'verifying'}
-                    onClick={() => {
-                      setSelectedMethod(campusOfflineLabel);
-                      if (phase === 'config_needed' || phase === 'qr_missing' || phase === 'failed') {
-                        setPhase('ready');
-                        setErrorMsg('');
-                      }
-                    }}
-                    className={`p-2.5 rounded-xl border text-center transition flex flex-col items-center gap-1 ${
-                      isOfflineMethod
-                        ? 'bg-amber-500/20 border-amber-400 text-amber-100 font-bold'
-                        : 'bg-[#0A081C] border-white/10 text-slate-300 hover:border-white/25'
-                    }`}
-                  >
-                    <Handshake className="w-4 h-4 text-amber-300" />
-                    <span className="text-[11px]">Campus Cash</span>
-                  </button>
-                </div>
-              </div>
+                );
+              })}
             </div>
-          )}
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedMethod(campusOfflineLabel);
+                setPhase('ready');
+                setErrorMsg('');
+              }}
+              className={`w-full p-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+                isOfflineMethod
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-100'
+                  : 'bg-[#0A081C] border-white/10 text-slate-300 hover:border-white/25'
+              }`}
+            >
+              <Handshake className="w-4 h-4 text-amber-300" /> {campusOfflineLabel}
+            </button>
+          </div>
+        )}
 
         {/* SELLER QR SCAN & PAY STAGE */}
         {(phase === 'qr_scan' || phase === 'submitting_proof') && activeOrder && (
           <div className="p-4 rounded-2xl bg-[#0A081C] border border-teal-400/40 space-y-3.5 text-xs">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="font-bold text-teal-300 flex items-center gap-1.5">
-                <QrCode className="w-4 h-4" /> Scan {sellerName}&apos;s QR Code &amp; Pay
+                <QrCode className="w-4 h-4" /> Scan &amp; Pay ₹{payableAmount.toLocaleString('en-IN')}
               </span>
               <span className="font-mono-num text-amber-300 font-bold flex items-center gap-1">
                 <Clock className="w-3.5 h-3.5" /> {mins}:{secs}
               </span>
             </div>
+
+            {displayedUpiId && uploadedQrSrc && (
+              <div className="flex gap-1.5 p-1 rounded-xl bg-white/5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setQrViewMode('dynamic')}
+                  className={`flex-1 py-1.5 rounded-lg font-bold transition ${
+                    qrViewMode === 'dynamic' ? 'bg-teal-500 text-slate-950' : 'text-slate-300'
+                  }`}
+                >
+                  Exact-Amount QR (₹{payableAmount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQrViewMode('uploaded')}
+                  className={`flex-1 py-1.5 rounded-lg font-bold transition ${
+                    qrViewMode === 'uploaded' ? 'bg-teal-500 text-slate-950' : 'text-slate-300'
+                  }`}
+                >
+                  Seller&apos;s Uploaded QR
+                </button>
+              </div>
+            )}
 
             <div className="flex flex-col items-center gap-2.5 p-3.5 rounded-2xl bg-white text-slate-900">
               {displayedQrSrc ? (
@@ -748,58 +567,71 @@ export default function PaymentCheckoutModal({
               ) : (
                 <div className="w-52 h-52 flex flex-col items-center justify-center text-slate-500 gap-2">
                   <Loader2 className="w-6 h-6 animate-spin" />
-                  <span>Loading QR Code...</span>
+                  <span>Generating QR Code...</span>
                 </div>
               )}
               <div className="text-center space-y-0.5">
                 <p className="text-xs font-bold text-slate-600">Pay Exact Amount to {sellerName}</p>
                 <p className="text-2xl font-black text-slate-950 font-mono-num">
-                  ₹{activeOrder.amountInr.toLocaleString('en-IN')}
+                  ₹{payableAmount.toLocaleString('en-IN')}
                 </p>
                 {displayedUpiId && (
-                  <p className="text-[11px] font-mono-num text-slate-700 font-semibold">{displayedUpiId}</p>
+                  <p className="text-[11px] font-mono-num text-slate-800 font-bold">{displayedUpiId}</p>
                 )}
+                <p className="text-[10px] font-mono-num text-slate-500">Order Ref: {activeOrder.id}</p>
               </div>
             </div>
 
-            {/* Quick Mobile Helpers: Save QR for "Scan from Gallery" + Copy UPI + Open UPI App */}
+            {/* Same-phone friendly controls: Copy UPI ID + Copy Amount + Save QR */}
             <div className="flex flex-wrap gap-2">
-              {displayedQrSrc && (
-                <a
-                  href={displayedQrSrc}
-                  download={`RE-SOURCE-${sellerName.replace(/\s+/g, '-')}-QR.png`}
-                  className="flex-1 min-w-[130px] py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold flex items-center justify-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5 text-teal-300" /> Save QR to Scan
-                </a>
-              )}
               {displayedUpiId && (
                 <button
                   type="button"
                   onClick={() => {
                     void navigator.clipboard?.writeText(displayedUpiId);
-                    showToast(`Copied UPI ID: ${displayedUpiId}`);
+                    showToast(`Copied Seller UPI ID: ${displayedUpiId}`);
                   }}
-                  className="py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-purple-200 font-bold flex items-center gap-1.5"
+                  className="flex-1 min-w-[140px] py-2.5 px-3 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-teal-100 font-bold flex items-center justify-center gap-1.5"
                 >
-                  <Copy className="w-3.5 h-3.5" /> Copy UPI
+                  <Copy className="w-3.5 h-3.5" /> Copy Seller UPI ID
                 </button>
               )}
-              {upiDeepLink && (
+              {displayedQrSrc && (
                 <a
-                  href={upiDeepLink}
-                  className="py-2 px-3 rounded-xl bg-teal-500/25 hover:bg-teal-500/35 border border-teal-400/40 text-teal-100 font-bold flex items-center gap-1.5"
+                  href={displayedQrSrc}
+                  download={`RE-SOURCE-${sellerName.replace(/\s+/g, '-')}-QR.png`}
+                  className="flex-1 min-w-[140px] py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold flex items-center justify-center gap-1.5"
                 >
-                  <ExternalLink className="w-3.5 h-3.5" /> Open UPI App
+                  <Download className="w-3.5 h-3.5 text-teal-300" /> Save QR Image
                 </a>
               )}
             </div>
 
-            {/* Submit UTR / Screenshot Proof */}
+            {/* Submit UTR / RRN Reference & Optional Screenshot */}
             <form onSubmit={handleSubmitQrProof} className="space-y-2.5 pt-2 border-t border-white/10">
               <div>
+                <p className="text-[11px] text-slate-300 mb-1.5 font-semibold">Paid using UPI App:</p>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {UPI_APPS.map((app) => (
+                    <button
+                      type="button"
+                      key={app.method}
+                      onClick={() => setSelectedMethod(app.method)}
+                      className={`py-1.5 px-1 rounded-lg border text-[10px] font-bold transition ${
+                        selectedMethod === app.method
+                          ? 'bg-teal-500/25 border-teal-400 text-teal-100'
+                          : 'bg-white/5 border-white/10 text-slate-300'
+                      }`}
+                    >
+                      {app.shortName}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
                 <label className="text-[11px] font-bold text-teal-200 block mb-1">
-                  After paying ₹{activeOrder.amountInr}, enter UPI Transaction ID / UTR Number:
+                  Enter UPI Transaction ID / UTR / RRN after paying ₹{payableAmount}:
                 </label>
                 <input
                   required
@@ -808,7 +640,7 @@ export default function PaymentCheckoutModal({
                     setUpiRefInput(e.target.value);
                     setErrorMsg('');
                   }}
-                  placeholder="e.g. 429812345678 (12-digit UTR in GPay/PhonePe/Paytm)"
+                  placeholder="e.g. 429812345678 (12-digit UTR / RRN)"
                   className="w-full px-3 py-2.5 rounded-xl bg-white/5 border border-teal-400/35 text-white font-mono-num"
                 />
               </div>
@@ -839,42 +671,49 @@ export default function PaymentCheckoutModal({
                 </p>
               )}
 
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="submit"
                   disabled={phase === 'submitting_proof'}
-                  className="flex-1 py-3 px-4 rounded-xl gradient-btn text-white font-extrabold flex items-center justify-center gap-2 disabled:opacity-60 min-h-[46px]"
+                  className="flex-1 min-w-[180px] py-3 px-4 rounded-xl gradient-btn text-white font-extrabold flex items-center justify-center gap-2 disabled:opacity-60 min-h-[46px]"
                 >
                   {phase === 'submitting_proof' ? (
                     <>
-                      <Loader2 className="w-4 h-4 animate-spin" /> Sending Proof...
+                      <Loader2 className="w-4 h-4 animate-spin" /> Submitting UTR...
                     </>
                   ) : (
                     <>
-                      <CheckCircle2 className="w-4 h-4" /> I&apos;ve Paid · Submit Proof
+                      <CheckCircle2 className="w-4 h-4" /> Submit UTR for Verification
                     </>
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    setPhase('ready');
-                    setErrorMsg('');
+                    setSelectedMethod(campusOfflineLabel);
+                    void runInitiateOrder(campusOfflineLabel);
                   }}
-                  className="px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 font-semibold"
+                  className="px-3 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 text-amber-200 font-semibold"
                 >
-                  Back
+                  Pay Cash Instead
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancelOrder}
+                  className="px-3 py-2.5 rounded-xl bg-white/10 hover:bg-rose-500/20 text-slate-200 font-semibold inline-flex items-center gap-1"
+                >
+                  <XCircle className="w-3.5 h-3.5" /> Cancel
                 </button>
               </div>
             </form>
           </div>
         )}
 
-        {/* QR MISSING PROMPT */}
+        {/* SELLER UPI/QR NOT CONFIGURED YET */}
         {phase === 'qr_missing' && (
           <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-xs space-y-2.5">
             <p className="font-bold text-amber-200 flex items-center gap-1.5">
-              <QrCode className="w-4 h-4 shrink-0" /> Seller Payment QR Code Not Uploaded Yet
+              <QrCode className="w-4 h-4 shrink-0" /> Seller UPI / QR Code Not Added Yet
             </p>
             <p className="text-slate-200 leading-relaxed">{errorMsg}</p>
             <div className="flex flex-col sm:flex-row gap-2">
@@ -888,7 +727,7 @@ export default function PaymentCheckoutModal({
                 className="flex-1 py-2.5 px-3 rounded-xl bg-teal-500/25 hover:bg-teal-500/35 border border-teal-400/40 text-teal-100 font-bold flex items-center justify-center gap-1.5 disabled:opacity-60"
               >
                 <BellRing className="w-3.5 h-3.5" />
-                {notifiedSellerQr ? `Notified ${sellerName}` : `Notify ${sellerName} to Upload QR`}
+                {notifiedSellerQr ? `Notified ${sellerName}` : `Notify ${sellerName} to Add UPI QR`}
               </button>
               <button
                 type="button"
@@ -905,48 +744,7 @@ export default function PaymentCheckoutModal({
           </div>
         )}
 
-        {/* Gateway Secrets Setup Explanation (Card / NetBanking fallback) */}
-        {phase === 'config_needed' && (
-          <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-xs space-y-2.5">
-            <p className="font-bold text-amber-200 flex items-center gap-1.5">
-              <AlertCircle className="w-4 h-4 shrink-0" /> Card / NetBanking Gateway Not Configured
-            </p>
-            <p className="text-slate-200 leading-relaxed">{errorMsg}</p>
-            {missingVars.length > 0 && (
-              <p className="text-[11px] font-mono-num text-amber-300">
-                Optional Gateway Secrets: {missingVars.join(', ')}
-              </p>
-            )}
-            <div className="flex flex-col sm:flex-row gap-2">
-              {sellerHasQr && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMethod('Google Pay (GPay)');
-                    setPhase('ready');
-                    setErrorMsg('');
-                  }}
-                  className="flex-1 py-2.5 rounded-xl bg-teal-500 text-slate-950 font-bold"
-                >
-                  Pay via Seller QR Code
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedMethod(campusOfflineLabel);
-                  setPhase('ready');
-                  setErrorMsg('');
-                }}
-                className="flex-1 py-2.5 rounded-xl bg-amber-400 text-slate-950 font-bold"
-              >
-                Switch to {campusOfflineLabel}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {errorMsg && phase !== 'config_needed' && phase !== 'qr_missing' && phase !== 'qr_scan' && (
+        {errorMsg && phase !== 'qr_missing' && phase !== 'qr_scan' && (
           <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-400/40 text-xs text-rose-200 space-y-2">
             <div className="flex items-start gap-2">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -961,85 +759,42 @@ export default function PaymentCheckoutModal({
                 }}
                 className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white font-bold inline-flex items-center gap-1.5"
               >
-                <RotateCcw className="w-3.5 h-3.5" /> Try Again or Switch App
+                <RotateCcw className="w-3.5 h-3.5" /> Retry Payment
               </button>
             )}
           </div>
         )}
 
-        {/* Pending Gateway Window (Razorpay fallback for Cards / NetBanking) */}
-        {phase === 'pending' && activeOrder && (
-          <div className="p-4 rounded-2xl bg-[#0A081C] border border-purple-400/35 space-y-3 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-purple-200 flex items-center gap-1.5">
-                <Clock className="w-4 h-4 text-amber-300" /> Complete Payment in {selectedMethod}
-              </span>
-              <span className="font-mono-num text-amber-300 font-bold">
-                {mins}:{secs}
-              </span>
-            </div>
-
-            {rzpPayload && (
-              <button
-                type="button"
-                onClick={() => void openRazorpayGateway(activeOrder, rzpPayload)}
-                className="w-full py-3 rounded-xl gradient-btn text-white font-bold flex items-center justify-center gap-2 min-h-[46px]"
-              >
-                <Wallet className="w-4 h-4" /> Open {selectedMethod} Checkout Window
-              </button>
-            )}
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={handleCheckStatus}
-                className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 font-semibold flex items-center justify-center gap-1.5"
-              >
-                <RefreshCw className="w-3.5 h-3.5" /> Check Status
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPhase('ready');
-                  setErrorMsg('');
-                }}
-                className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 font-semibold"
-              >
-                Switch Method
-              </button>
-            </div>
-          </div>
-        )}
-
-        {phase === 'verifying' && (
-          <div className="p-4 rounded-2xl bg-purple-500/15 border border-purple-400/40 text-xs text-purple-100 flex items-center gap-2.5">
-            <Loader2 className="w-5 h-5 animate-spin text-teal-300 shrink-0" />
-            <span>Verifying payment and updating order record...</span>
-          </div>
-        )}
-
-        {phase === 'pending_verification' && (
-          <div className="p-5 rounded-2xl bg-teal-500/15 border border-teal-400/40 text-center space-y-2.5">
-            <CheckCircle2 className="w-11 h-11 text-teal-300 mx-auto" />
-            <p className="text-lg font-black text-white">Payment Proof Sent to {sellerName}!</p>
+        {/* VERIFICATION PENDING (NEVER AUTO-PAID) */}
+        {phase === 'verification_pending' && (
+          <div className="p-5 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-center space-y-2.5">
+            <Clock className="w-11 h-11 text-amber-300 mx-auto" />
+            <p className="text-lg font-black text-white">Payment Verification Pending</p>
             <p className="text-xs text-slate-200 leading-relaxed">
-              {sellerName} has been notified to check their UPI app and confirm receipt of ₹
-              {(activeOrder?.amountInr || request.amountInr).toLocaleString('en-IN')}.
+              Your UTR reference has been sent to <strong className="text-white">{sellerName}</strong> and Admin. The order will be marked <strong>Paid</strong> once verified.
             </p>
             <div className="p-2.5 rounded-xl bg-[#0A081C] border border-white/10 text-[11px] text-slate-300 space-y-1 font-mono-num">
               <div>Order: {activeOrder?.id}</div>
+              <div>Amount: ₹{payableAmount.toLocaleString('en-IN')}</div>
               {(activeOrder?.upiTransactionRef || upiRefInput) && (
-                <div className="text-teal-300">UTR / Ref: {activeOrder?.upiTransactionRef || upiRefInput}</div>
+                <div className="text-teal-300">UTR / RRN: {activeOrder?.upiTransactionRef || upiRefInput}</div>
               )}
-              <div className="text-amber-300">Status: Awaiting Seller Confirmation</div>
+              <div className="text-amber-300 font-bold">Status: Verification Pending</div>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={handleCheckStatus}
-                className="px-4 py-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-slate-200 flex items-center gap-1.5"
+                className="px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-slate-200 flex items-center gap-1.5"
               >
-                <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                <RefreshCw className="w-3.5 h-3.5" /> Refresh Status
+              </button>
+              <button
+                type="button"
+                onClick={handleCancelOrder}
+                className="px-3.5 py-2.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-xs font-bold text-rose-200 flex items-center gap-1"
+              >
+                <XCircle className="w-3.5 h-3.5" /> Cancel Order
               </button>
               <button
                 type="button"
@@ -1047,7 +802,7 @@ export default function PaymentCheckoutModal({
                   onSuccess?.(activeOrder?.transactionId);
                   onClose();
                 }}
-                className="flex-1 py-3 rounded-xl gradient-btn text-sm font-bold text-white"
+                className="flex-1 py-2.5 rounded-xl gradient-btn text-sm font-bold text-white"
               >
                 Done
               </button>
@@ -1055,11 +810,12 @@ export default function PaymentCheckoutModal({
           </div>
         )}
 
+        {/* CONFIRMED PAID / CAMPUS HANDOVER */}
         {phase === 'paid' && (
           <div className="p-5 rounded-2xl bg-teal-500/15 border border-teal-400/40 text-center space-y-2.5">
             <CheckCircle2 className="w-11 h-11 text-teal-300 mx-auto" />
             <p className="text-lg font-black text-white">
-              {isOfflineMethod ? 'Campus Order Confirmed!' : 'Payment Verified & Confirmed!'}
+              {isOfflineMethod ? 'Campus Order Confirmed!' : 'Payment Verified & Paid!'}
             </p>
             <p className="text-xs text-slate-200">
               Seller <strong className="text-white">{sellerName}</strong> has been notified.
@@ -1067,13 +823,10 @@ export default function PaymentCheckoutModal({
             <div className="p-2.5 rounded-xl bg-[#0A081C] border border-white/10 text-[11px] text-slate-300 space-y-1 font-mono-num">
               <div>Order: {activeOrder?.id}</div>
               {(activeOrder?.gatewayPaymentId || activeOrder?.upiTransactionRef) && (
-                <div>Ref: {activeOrder.gatewayPaymentId || activeOrder.upiTransactionRef}</div>
+                <div>UTR / Ref: {activeOrder.gatewayPaymentId || activeOrder.upiTransactionRef}</div>
               )}
               {activeOrder?.settlementStatus && (
-                <div className="text-teal-300">
-                  Settlement: {activeOrder.settlementStatus}
-                  {activeOrder.razorpayTransferId ? ` (${activeOrder.razorpayTransferId})` : ''}
-                </div>
+                <div className="text-teal-300">Status: {activeOrder.status} ({activeOrder.settlementStatus})</div>
               )}
             </div>
             <button
@@ -1086,45 +839,31 @@ export default function PaymentCheckoutModal({
           </div>
         )}
 
-        {/* Primary Thumb-Friendly Pay CTA */}
-        {phase !== 'paid' &&
-          phase !== 'pending_verification' &&
-          phase !== 'qr_scan' &&
-          phase !== 'submitting_proof' &&
-          phase !== 'pending' &&
-          phase !== 'verifying' && (
-            <div className="flex gap-2.5 pt-1">
-              <button
-                type="button"
-                disabled={phase === 'initiating'}
-                onClick={handleInitiatePayment}
-                className="flex-1 py-3.5 px-4 rounded-2xl gradient-btn text-sm sm:text-base font-extrabold text-white flex items-center justify-center gap-2 disabled:opacity-60 min-h-[48px]"
-              >
-                {phase === 'initiating' ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" /> Loading Checkout...
-                  </>
-                ) : isOfflineMethod ? (
-                  <>Confirm Handover · ₹{request.amountInr.toLocaleString('en-IN')}</>
-                ) : isUpiMethod(selectedMethod) ? (
-                  <>
-                    <QrCode className="w-4 h-4" /> Scan QR &amp; Pay ₹{request.amountInr.toLocaleString('en-IN')}
-                  </>
-                ) : (
-                  <>
-                    Pay ₹{request.amountInr.toLocaleString('en-IN')} with {selectedMethod}
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={handleCancelOrder}
-                className="px-4 py-3.5 rounded-2xl bg-white/10 hover:bg-white/15 text-xs font-bold text-slate-200"
-              >
-                Cancel
-              </button>
-            </div>
-          )}
+        {/* Primary CTA when in ready / failed / timed_out */}
+        {(phase === 'ready' || phase === 'failed' || phase === 'timed_out') && (
+          <div className="flex gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => void runInitiateOrder()}
+              className="flex-1 py-3.5 px-4 rounded-2xl gradient-btn text-sm sm:text-base font-extrabold text-white flex items-center justify-center gap-2 min-h-[48px]"
+            >
+              {isOfflineMethod ? (
+                <>Confirm Handover · ₹{request.amountInr.toLocaleString('en-IN')}</>
+              ) : (
+                <>
+                  <QrCode className="w-4 h-4" /> Show UPI QR Code · ₹{request.amountInr.toLocaleString('en-IN')}
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={handleCloseModal}
+              className="px-4 py-3.5 rounded-2xl bg-white/10 hover:bg-white/15 text-xs font-bold text-slate-200"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

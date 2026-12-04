@@ -85,6 +85,7 @@ export function UploadResourcePage() {
   const [uploadedPhotos, setUploadedPhotos] = useState<string[]>([]);
   const [uploadedVideos, setUploadedVideos] = useState<string[]>([]);
   const [sellerPaymentQr, setSellerPaymentQr] = useState<string>('');
+  const [sellerUpiId, setSellerUpiId] = useState<string>(user?.payoutAccount?.upiVpa || '');
   const [recognizingImage, setRecognizingImage] = useState(false);
   const [aiRecognition, setAiRecognition] = useState<AiImageRecognitionResult | null>(null);
   const [aiRecognitionError, setAiRecognitionError] = useState('');
@@ -260,6 +261,7 @@ export function UploadResourcePage() {
       deposit: form.deposit,
       exchangeFor: form.exchangeFor,
       sellerPaymentQr: sellerPaymentQr || undefined,
+      sellerUpiId: sellerUpiId.trim() || undefined,
     });
     setSubmitting(false);
 
@@ -268,6 +270,7 @@ export function UploadResourcePage() {
       setUploadedPhotos([]);
       setUploadedVideos([]);
       setSellerPaymentQr('');
+      setSellerUpiId(user?.payoutAccount?.upiVpa || '');
       setForm((f) => ({ ...f, name: '', description: '', imageUrl: '', secondImageUrl: '', videoUrl: '' }));
     }
   };
@@ -277,6 +280,7 @@ export function UploadResourcePage() {
     setUploadedPhotos(r.images || []);
     setUploadedVideos(r.videos || []);
     setSellerPaymentQr(r.sellerPaymentQr || '');
+    setSellerUpiId(r.sellerUpiId || user?.payoutAccount?.upiVpa || '');
     setForm({
       name: r.name,
       description: r.description,
@@ -765,15 +769,21 @@ export function UploadResourcePage() {
               <div className="p-3.5 rounded-2xl bg-teal-500/10 border border-teal-400/35 space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-bold text-teal-200 flex items-center gap-1.5">
-                    <QrCode className="w-4 h-4 text-teal-300" /> Seller Payment QR Code (Buyers Scan &amp; Pay You)
+                    <QrCode className="w-4 h-4 text-teal-300" /> Seller UPI ID &amp; Payment QR Code
                   </span>
                   <Link to="/dashboard" className="text-[11px] text-purple-200 underline">
                     Manage in Dashboard →
                   </Link>
                 </div>
                 <p className="text-[11px] text-slate-300">
-                  Upload your GPay, PhonePe, Paytm, or Bank UPI QR screenshot so buyers can scan and pay you directly.
+                  Enter your verified UPI ID (for an exact-amount QR code) and/or upload your GPay/PhonePe/Paytm QR screenshot.
                 </p>
+                <input
+                  value={sellerUpiId}
+                  onChange={(e) => setSellerUpiId(e.target.value)}
+                  placeholder="Your Verified UPI ID (e.g. yourname@okicici)"
+                  className="w-full px-3 py-2 rounded-xl bg-[#0A081C] border border-teal-400/35 text-white font-mono-num"
+                />
                 <div className="flex flex-wrap items-center gap-3">
                   {(sellerPaymentQr || user?.payoutAccount?.paymentQrImage) && (
                     <div className="relative w-16 h-16 rounded-xl bg-white p-1 border border-teal-400/50 shrink-0">
@@ -800,7 +810,7 @@ export function UploadResourcePage() {
                       ? 'Replace Listing QR Code'
                       : user?.payoutAccount?.paymentQrImage
                       ? 'Profile QR Active · Upload Custom QR'
-                      : 'Upload Payment QR Screenshot'}
+                      : 'Upload Payment QR Screenshot (Optional)'}
                     <input
                       type="file"
                       accept="image/*"
@@ -1517,8 +1527,6 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
                                 'PhonePe',
                                 'Paytm',
                                 'BHIM / Other UPI',
-                                'Credit / Debit Card',
-                                'Net Banking',
                                 'Cash on Campus Handover',
                                 'Mutual Deal (Settle with Owner)',
                               ] as PaymentMethod[]).map((m) => (

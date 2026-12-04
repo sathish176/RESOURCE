@@ -34,7 +34,6 @@ import type {
   AiReturnCheckResult,
   PaymentCheckoutRequest,
   SellerPayoutAccount,
-  SellerPayoutInput,
 } from '../types';
 
 const PREFS_STORAGE_KEY = 'resource_psgitech_ui_prefs_v1';
@@ -67,6 +66,7 @@ interface AddResourceInput {
   deposit?: number;
   exchangeFor?: string;
   sellerPaymentQr?: string;
+  sellerUpiId?: string;
 }
 
 interface RegisterInput {
@@ -98,28 +98,14 @@ export interface CreatePaymentOrderResult {
   ok: boolean;
   reused?: boolean;
   missingSellerQr?: boolean;
-  missingGatewayConfig?: boolean;
-  missingVars?: string[];
   error?: string;
   order?: PaymentOrder;
   sellerQr?: {
     qrImage?: string;
     upiVpa?: string;
+    upiUri?: string;
     sellerName: string;
     amountInr: number;
-  };
-  razorpay?: {
-    keyId: string;
-    orderId: string;
-    amount: number;
-    currency: string;
-    name: string;
-    description: string;
-    prefill: {
-      name: string;
-      email: string;
-      contact: string;
-    };
   };
 }
 
@@ -209,16 +195,11 @@ interface AppContextValue {
   ) => Promise<void>;
   chargeDamageFine: (txId: string, fineAmount: number, damageNote: string) => Promise<boolean>;
   createPaymentOrder: (payload: CreatePaymentOrderPayload) => Promise<CreatePaymentOrderResult>;
-  verifyRazorpayPayment: (payload: {
-    orderId: string;
-    razorpay_order_id: string;
-    razorpay_payment_id: string;
-    razorpay_signature: string;
-  }) => Promise<{ ok: boolean; error?: string; order?: PaymentOrder; transaction?: CampusTransaction }>;
   submitQrPaymentProof: (payload: {
     orderId: string;
     upiTransactionRef: string;
     paymentProofImage?: string;
+    paymentMethod?: PaymentMethod;
   }) => Promise<{ ok: boolean; error?: string; order?: PaymentOrder }>;
   confirmQrPayment: (payload: {
     orderId: string;
@@ -244,9 +225,6 @@ interface AppContextValue {
     }
   ) => void;
   closeQuickCheckout: () => void;
-  saveSellerPayoutAccount: (
-    input: SellerPayoutInput
-  ) => Promise<{ ok: boolean; error?: string; payoutAccount?: SellerPayoutAccount }>;
   saveSellerPaymentQr: (input: {
     paymentQrImage?: string;
     upiVpa?: string;
@@ -300,7 +278,7 @@ interface AppContextValue {
   loggedInMembersCount: number;
   totalRegisteredUsers: number;
   registerAccount: (form: RegisterInput) => Promise<{ ok: boolean; error?: string }>;
-  loginWithPassword: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  loginWithPassword: (email: string, password: string) => Promise<{ ok: boolean; error?: string; notRegistered?: boolean }>;
   requestPasswordReset: (email: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
   resetPasswordWithCode: (email: string, code: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
   logoutUser: () => Promise<void>;
@@ -422,7 +400,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             return {
               res,
               data: null,
-              networkError: `Unexpected server response (HTTP ${res.status}). Please refresh the page and try again.`,
+              networkError:
+                res.status === 404
+                  ? 'API endpoint unreachable (HTTP 404). Please refresh the page and ensure the app server is running.'
+                  : `Unexpected server response (HTTP ${res.status}). Please refresh the page and try again.`,
             };
           }
           const data = (await res.json()) as T;
@@ -997,8 +978,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return {
         ok: false,
         missingSellerQr: Boolean(data.missingSellerQr),
-        missingGatewayConfig: Boolean(data.missingGatewayConfig),
-        missingVars: Array.isArray(data.missingVars) ? data.missingVars : undefined,
         error: data.error || 'Unable to initiate payment order.',
       };
     }
@@ -1008,33 +987,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return data;
   };
 
-  const verifyRazorpayPayment = async (payload: {
-    orderId: string;
-    razorpay_order_id: string;
-    razorpay_payment_id: string;
-    razorpay_signature: string;
-  }) => {
-    try {
-      const res = await apiFetch('/api/payments/verify', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (data?.state) applyServerState(data.state);
-      if (!res.ok || !data?.ok) {
-        return { ok: false, error: data?.error || 'Payment verification failed.' };
-      }
-      showToast('Payment verified & confirmed!');
-      return { ok: true, order: data.order, transaction: data.transaction };
-    } catch {
-      return { ok: false, error: 'Network error verifying payment.' };
-    }
-  };
-
   const submitQrPaymentProof = async (payload: {
     orderId: string;
     upiTransactionRef: string;
     paymentProofImage?: string;
+    paymentMethod?: PaymentMethod;
   }): Promise<{ ok: boolean; error?: string; order?: PaymentOrder }> => {
     if (!requirePsgUser()) {
       return { ok: false, error: 'Please sign in first.' };
@@ -1199,8 +1156,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       sellerName: item.sellerName,
       sellerEmail: item.sellerEmail,
       sellerDepartment: item.department,
-      sellerRouteVerified: item.sellerRouteVerified,
-      sellerPayoutConfigured: item.sellerPayoutConfigured,
       sellerPaymentQr: item.sellerPaymentQr,
       sellerUpiId: item.sellerUpiId,
       listedPriceInr: listedTotal,
@@ -1251,43 +1206,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     showToast(
       input.clearQr
         ? 'Payment QR Code removed.'
-        : 'Your Payment QR Code is saved! Buyers can now scan & pay you directly.'
+        : 'Your UPI ID & Payment QR settings are saved! Buyers can scan & pay you directly.'
     );
     return { ok: true, payoutAccount: data.payoutAccount };
-  };
-
-  const saveSellerPayoutAccount = async (
-    input: SellerPayoutInput
-  ): Promise<{ ok: boolean; error?: string; payoutAccount?: SellerPayoutAccount }> => {
-    if (!requirePsgUser()) {
-      return { ok: false, error: 'Please sign in first.' };
-    }
-    try {
-      const res = await apiFetch('/api/seller/payout-account', {
-        method: 'POST',
-        body: JSON.stringify(input),
-      });
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
-        const msg = data?.error || 'Could not save payout account.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
-      }
-      if (data.updatedUser) setUser(data.updatedUser);
-      if (data.state) applyServerState(data.state);
-      showToast(
-        data.payoutAccount?.routeVerified
-          ? 'Seller payout account verified for Razorpay Route!'
-          : data.payoutAccount?.paymentQrImage
-          ? 'Seller Payment QR Code & payout profile saved!'
-          : 'Seller payout bank details saved (masked).'
-      );
-      return { ok: true, payoutAccount: data.payoutAccount };
-    } catch {
-      const msg = 'Network error saving seller payout account.';
-      showToast(msg, 'error');
-      return { ok: false, error: msg };
-    }
   };
 
   // --- Buyer-Seller Negotiations ---
@@ -1712,7 +1633,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const loginWithPassword = async (
     email: string,
     password: string
-  ): Promise<{ ok: boolean; error?: string }> => {
+  ): Promise<{ ok: boolean; error?: string; notRegistered?: boolean }> => {
     if (!isPsgCollegeEmail(email)) {
       return {
         ok: false,
@@ -1724,6 +1645,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const { res, data, networkError } = await fetchJsonWithRetry<{
       ok?: boolean;
       error?: string;
+      notRegistered?: boolean;
       token?: string;
       user?: StudentUser;
       state?: ScopedServerState;
@@ -1736,7 +1658,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: networkError || 'Unable to reach server during sign-in. Please retry.' };
     }
     if (!res.ok || !data.ok || !data.user) {
-      return { ok: false, error: data.error || 'Sign in failed.' };
+      return {
+        ok: false,
+        notRegistered: Boolean(data.notRegistered),
+        error: data.error || 'Sign in failed.',
+      };
     }
     if (data.token) authTokenRef.current = data.token;
     if (data.state) applyServerState(data.state);
@@ -1859,7 +1785,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         updateTransactionReturnCheck,
         chargeDamageFine,
         createPaymentOrder,
-        verifyRazorpayPayment,
         submitQrPaymentProof,
         confirmQrPayment,
         requestSellerQrUpload,
@@ -1869,7 +1794,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         quickCheckoutRequest,
         openQuickCheckout,
         closeQuickCheckout,
-        saveSellerPayoutAccount,
         saveSellerPaymentQr,
         submitNegotiation,
         respondNegotiation,

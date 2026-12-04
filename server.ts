@@ -41,8 +41,6 @@ import type {
   ResourceRequest,
   SearchLog,
   SellerPayoutAccount,
-  SellerPayoutStatus,
-  SettlementMode,
   SettlementStatus,
   StudentUser,
   VisitorLog,
@@ -90,7 +88,7 @@ const DATA_DIR = path.resolve(__dirname, '.data');
 const STATE_FILE = path.join(DATA_DIR, 'campus-state.json');
 
 const DEFAULT_ANNOUNCEMENT =
-  'Exclusively for PSG Institute of Technology and Applied Research (@psgitech.ac.in) · GPay, PhonePe, Paytm & UPI Accepted · Direct Phone & WhatsApp Contact.';
+  'Exclusively for PSG Institute of Technology and Applied Research (@psgitech.ac.in) · Direct Seller UPI QR Payments & Campus Handover · Phone & WhatsApp Contact.';
 
 // --- Password & Token Hashing (Node built-in crypto, never plaintext) ---
 function hashPassword(plain: string): string {
@@ -179,6 +177,34 @@ function loadStateFromDisk(): CampusState {
         return { ...acc, email: cleanEmail, role };
       });
 
+      const rawOrders = Array.isArray(parsed.paymentOrders) ? parsed.paymentOrders : [];
+      const paymentOrders = rawOrders
+        .filter((o) => o && (o.gateway as string) !== 'razorpay')
+        .map((o) => {
+          if ((o.status as string) === 'Pending Verification') {
+            migrated = true;
+            return {
+              ...o,
+              status: 'Verification Pending' as const,
+              settlementStatus: 'Verification Pending' as const,
+            };
+          }
+          return o;
+        });
+
+      const rawTxs = Array.isArray(parsed.transactions) ? parsed.transactions : [];
+      const transactions = rawTxs.map((t) => {
+        if ((t.paymentStatus as string) === 'Pending Verification') {
+          migrated = true;
+          return {
+            ...t,
+            paymentStatus: 'Verification Pending' as const,
+            settlementStatus: 'Verification Pending' as const,
+          };
+        }
+        return t;
+      });
+
       const state: CampusState = {
         ...base,
         ...parsed,
@@ -193,9 +219,9 @@ function loadStateFromDisk(): CampusState {
         posts: Array.isArray(parsed.posts) ? parsed.posts : base.posts,
         categories:
           Array.isArray(parsed.categories) && parsed.categories.length > 0 ? parsed.categories : base.categories,
-        transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+        transactions,
         negotiations: Array.isArray(parsed.negotiations) ? parsed.negotiations : [],
-        paymentOrders: Array.isArray(parsed.paymentOrders) ? parsed.paymentOrders : [],
+        paymentOrders,
         mediationCases: Array.isArray(parsed.mediationCases) ? parsed.mediationCases : [],
         searchLogs: Array.isArray(parsed.searchLogs) ? parsed.searchLogs : [],
         messages: Array.isArray(parsed.messages) ? parsed.messages : [],
@@ -237,14 +263,10 @@ function maskPayoutAccount(p?: SellerPayoutAccount): SellerPayoutAccount | undef
   if (!p) return undefined;
   return {
     legalName: p.legalName,
-    bankAccountLast4: p.bankAccountLast4 ? String(p.bankAccountLast4).slice(-4) : undefined,
-    ifscCode: p.ifscCode,
     upiVpa: p.upiVpa,
     paymentQrImage: p.paymentQrImage,
     qrUpdatedAt: p.qrUpdatedAt,
-    razorpayAccountId: p.razorpayAccountId,
-    status: p.status,
-    routeVerified: Boolean(p.routeVerified),
+    status: p.paymentQrImage ? 'qr_active' : p.upiVpa ? 'upi_active' : 'not_connected',
     lastCheckedAt: p.lastCheckedAt,
     statusNote: p.statusNote,
   };
@@ -521,18 +543,15 @@ function buildScopedStateForUser(user: StudentUser) {
   const isAdmin = isMainCreatorEmail(user.email);
   const uEmail = user.email.trim().toLowerCase();
   const metrics = getPublicMetrics();
-  const routeEnabled = getRazorpayConfig().routeEnabled;
 
-  // Attach safe public settlement readiness flags & seller QR code to listings without exposing any bank account/IFSC numbers
+  // Attach per-seller verified UPI ID & QR code to listings cleanly (never hardcoded)
   const safeResources = campusState.resources.map((r) => {
     const sellerAcc = findSellerAccount(r.sellerId, r.sellerEmail);
     const payout = sellerAcc?.payoutAccount;
     const sellerPaymentQr = r.sellerPaymentQr || payout?.paymentQrImage;
-    const sellerUpiId = payout?.upiVpa;
+    const sellerUpiId = r.sellerUpiId || payout?.upiVpa;
     return {
       ...r,
-      sellerPayoutConfigured: Boolean(payout?.bankAccountLast4),
-      sellerRouteVerified: Boolean(routeEnabled && payout?.routeVerified && payout?.razorpayAccountId),
       sellerPaymentQr,
       sellerUpiId,
       sellerQrConfigured: Boolean(sellerPaymentQr || sellerUpiId),
@@ -654,29 +673,9 @@ async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise
   throw lastErr;
 }
 
-// --- Razorpay & Razorpay Route Helpers (credentials exclusively from process.env) ---
-function getRazorpayConfig() {
-  const keyId = String(process.env.RAZORPAY_KEY_ID || '').trim();
-  const keySecret = String(process.env.RAZORPAY_KEY_SECRET || '').trim();
-  const webhookSecret = String(process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
-  const configured = Boolean(keyId && keySecret);
-  const routeEnabled = configured && String(process.env.RAZORPAY_ROUTE_ENABLED || '').toLowerCase() === 'true';
-  return {
-    configured,
-    routeEnabled,
-    keyId,
-    keySecret,
-    webhookSecret,
-    mode: keyId.startsWith('rzp_live_') ? 'live' : 'test',
-  };
-}
-
-function mapRazorpayAccountStatus(rawStatus?: string): SellerPayoutStatus {
-  const s = String(rawStatus || '').toLowerCase();
-  if (s === 'activated') return 'activated';
-  if (s === 'under_review') return 'under_review';
-  if (s === 'needs_clarification' || s === 'suspended') return 'needs_clarification';
-  return 'pending_kyc';
+function buildUpiPaymentUri(upiId: string, sellerName: string, amountInr: number, orderId: string, resourceName: string): string {
+  const amt = amountInr.toFixed(2);
+  return `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(sellerName)}&am=${amt}&cu=INR&tr=${encodeURIComponent(orderId)}&tn=${encodeURIComponent(`RE:SOURCE ${resourceName.slice(0, 28)}`)}`;
 }
 
 function awardGreenPoints(email: string | undefined, pts: number) {
@@ -690,7 +689,7 @@ function awardGreenPoints(email: string | undefined, pts: number) {
 function finalizePaidOrder(
   order: PaymentOrder,
   gatewayPaymentId: string,
-  razorpayTransferId?: string
+  verifiedByEmail?: string
 ): { order: PaymentOrder; tx?: CampusTransaction } {
   // Idempotent: if already finalized, return existing transaction without duplicating
   if (order.status === 'Paid' && order.transactionId) {
@@ -701,20 +700,22 @@ function finalizePaidOrder(
   order.status = 'Paid';
   order.gatewayPaymentId = gatewayPaymentId;
   order.paidAt = nowStamp();
-  if (razorpayTransferId) {
-    order.razorpayTransferId = razorpayTransferId;
+  if (verifiedByEmail) {
+    order.verifiedByEmail = verifiedByEmail;
   }
 
+  const verifiedByAdmin = Boolean(
+    verifiedByEmail &&
+      isMainCreatorEmail(verifiedByEmail) &&
+      verifiedByEmail.toLowerCase() !== (order.sellerEmail || '').toLowerCase()
+  );
+
   const finalSettlementStatus: SettlementStatus =
-    order.settlementMode === 'seller_qr_direct'
-      ? 'Confirmed by Seller'
-      : order.settlementMode === 'razorpay_route_transfer'
-      ? order.settlementStatus === 'Settled to Seller'
-        ? 'Settled to Seller'
-        : 'Transfer Initiated'
-      : order.settlementMode === 'campus_handover'
+    order.settlementMode === 'campus_handover'
       ? 'Campus Handover'
-      : 'Awaiting Seller KYC';
+      : verifiedByAdmin
+      ? 'Verified by Admin'
+      : 'Confirmed by Seller';
   order.settlementStatus = finalSettlementStatus;
 
   if (order.actionType === 'Fine' && order.fineTxId) {
@@ -734,8 +735,7 @@ function finalizePaidOrder(
         settlementMode: order.settlementMode,
         settlementStatus: finalSettlementStatus,
         settlementNote: order.settlementNote,
-        razorpayAccountId: order.razorpayAccountId,
-        razorpayTransferId: order.razorpayTransferId,
+        verifiedByEmail,
         status: `Damage Fine Paid (₹${order.amountInr} via ${order.paymentMethod})`,
       };
       return targetTx;
@@ -745,11 +745,11 @@ function finalizePaidOrder(
     );
     order.transactionId = order.fineTxId;
     pushNotification(
-      `Damage fine ₹${order.amountInr} paid by ${order.buyerName} (${order.paymentMethod}, ${gatewayPaymentId}). Settlement: ${finalSettlementStatus}.`,
+      `Damage fine ₹${order.amountInr} paid by ${order.buyerName} (${order.paymentMethod}, ${gatewayPaymentId}). Verified.`,
       order.sellerEmail
     );
     pushNotification(
-      `Your damage fine payment of ₹${order.amountInr} for "${order.resourceName}" is verified.`,
+      `Your damage fine payment of ₹${order.amountInr} for "${order.resourceName}" is verified & Paid.`,
       order.buyerEmail
     );
     persistState();
@@ -789,15 +789,12 @@ function finalizePaidOrder(
     settlementMode: order.settlementMode,
     settlementStatus: finalSettlementStatus,
     settlementNote: order.settlementNote,
-    razorpayAccountId: order.razorpayAccountId,
-    razorpayTransferId: order.razorpayTransferId,
+    verifiedByEmail,
     negotiationId: order.negotiationId,
     status:
       order.actionType === 'Rent'
         ? `Rental Paid (${order.rentDuration || '1 Week'}) · ${order.paymentMethod}`
-        : order.gateway === 'seller_qr'
-        ? `Sold · Seller Confirmed QR Payment (${order.paymentMethod})`
-        : `Sold · Verified Payment via ${order.paymentMethod}`,
+        : `Sold · Paid & Verified (${order.paymentMethod})`,
     borrowStatus: order.actionType === 'Rent' ? 'Requested' : undefined,
     rentDuration: order.rentDuration,
     returnDate: order.rentReturnDate || (order.actionType === 'Rent' ? '2026-12-12' : undefined),
@@ -850,11 +847,11 @@ function finalizePaidOrder(
   awardGreenPoints(order.sellerEmail, 25);
 
   pushNotification(
-    `"${order.resourceName}" purchased by ${order.buyerName} for ₹${order.amountInr} (${order.paymentMethod}, verified ${gatewayPaymentId}).`,
+    `"${order.resourceName}" verified as Paid by ${order.buyerName} for ₹${order.amountInr} (${order.paymentMethod}, UTR: ${gatewayPaymentId}).`,
     order.sellerEmail
   );
   pushNotification(
-    `Payment verified for "${order.resourceName}" (₹${order.amountInr} via ${order.paymentMethod}). +25 Green Points!`,
+    `Payment verified & Paid for "${order.resourceName}" (₹${order.amountInr} via ${order.paymentMethod}). +25 Green Points!`,
     order.buyerEmail
   );
 
@@ -889,15 +886,7 @@ async function startServer() {
   app.set('trust proxy', true);
   const server = http.createServer(app);
 
-  // Preserve rawBody for Razorpay webhook HMAC verification
-  app.use(
-    express.json({
-      limit: '16mb',
-      verify: (req, _res, buf) => {
-        (req as AuthedRequest).rawBody = buf;
-      },
-    })
-  );
+  app.use(express.json({ limit: '16mb' }));
 
   // WebSocket server on HTTP server (/ws) for real-time multi-user sync
   const wss = new WebSocketServer({ server, path: '/ws' });
@@ -1147,8 +1136,9 @@ async function startServer() {
       const cleanEmail = email.trim().toLowerCase();
       const account = campusState.registeredAccounts.find((acc) => acc.email.toLowerCase() === cleanEmail);
       if (!account) {
-        return res.status(404).json({
+        return res.status(401).json({
           ok: false,
+          notRegistered: true,
           error: 'No account found with this PSG iTech email. Please click "Set Password / Register" first.',
         });
       }
@@ -1248,8 +1238,9 @@ async function startServer() {
       const cleanEmail = email.trim().toLowerCase();
       const exists = campusState.registeredAccounts.some((acc) => acc.email.toLowerCase() === cleanEmail);
       if (!exists) {
-        return res.status(404).json({
+        return res.status(400).json({
           ok: false,
+          notRegistered: true,
           error: 'No registered account found for this PSG iTech email. Create an account first.',
         });
       }
@@ -1453,26 +1444,31 @@ async function startServer() {
       return res.status(400).json({ ok: false, error: `Payment QR image error: ${qrCheck.error}` });
     }
     const cleanQrImage = qrCheck.value ? qrCheck.value : undefined;
+    const rawUpi = String(form.sellerUpiId ?? '').trim();
+    if (rawUpi && !/^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(rawUpi)) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid seller UPI ID (e.g. name@okaxis) or leave blank.' });
+    }
+    const cleanUpi = rawUpi || undefined;
 
-    // Also save QR onto seller's profile payoutAccount if provided and not yet configured
-    if (cleanQrImage) {
+    // Also save QR / UPI ID onto seller's profile payoutAccount if provided
+    if (cleanQrImage || cleanUpi) {
       campusState.registeredAccounts = campusState.registeredAccounts.map((a) => {
         if (a.email.toLowerCase() !== user.email.toLowerCase()) return a;
         const existingPayout = a.payoutAccount;
+        const nextQr = cleanQrImage || existingPayout?.paymentQrImage;
+        const nextUpi = cleanUpi || existingPayout?.upiVpa;
         return {
           ...a,
           payoutAccount: {
             legalName: existingPayout?.legalName || user.name,
-            bankAccountLast4: existingPayout?.bankAccountLast4,
-            ifscCode: existingPayout?.ifscCode,
-            upiVpa: existingPayout?.upiVpa,
-            razorpayAccountId: existingPayout?.razorpayAccountId,
-            paymentQrImage: cleanQrImage,
-            qrUpdatedAt: nowStamp(),
-            status: existingPayout?.status || 'not_connected',
-            routeVerified: Boolean(existingPayout?.routeVerified),
+            upiVpa: nextUpi,
+            paymentQrImage: nextQr,
+            qrUpdatedAt: nextQr ? nowStamp() : existingPayout?.qrUpdatedAt,
+            status: nextQr ? 'qr_active' : nextUpi ? 'upi_active' : 'not_connected',
             lastCheckedAt: nowStamp(),
-            statusNote: existingPayout?.statusNote || 'Seller Payment QR Code saved for direct UPI scan & pay.',
+            statusNote: nextUpi
+              ? `Seller UPI ID (${nextUpi}) active for UPI QR payments.`
+              : 'Seller Payment QR Code saved for UPI scan & pay.',
           },
         };
       });
@@ -1518,6 +1514,7 @@ async function startServer() {
       sellerPhone,
       sellerWhatsapp,
       sellerPaymentQr: cleanQrImage,
+      sellerUpiId: cleanUpi,
       sellerRating: 5.0,
       verified: true,
       status: 'Available',
@@ -1556,6 +1553,10 @@ async function startServer() {
     const qrCheck = sanitizeSafeImageDataUrl(updates.sellerPaymentQr);
     if (qrCheck.ok === false) {
       return res.status(400).json({ ok: false, error: `Payment QR image error: ${qrCheck.error}` });
+    }
+    const patchUpiRaw = updates.sellerUpiId !== undefined ? String(updates.sellerUpiId || '').trim() : undefined;
+    if (patchUpiRaw && !/^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(patchUpiRaw)) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid seller UPI ID (e.g. name@okaxis) or leave blank.' });
     }
 
     const nextAction = (updates.action || existing.action) as ResourceItem['action'];
@@ -1598,6 +1599,7 @@ async function startServer() {
       ...(Array.isArray(updates.images) && updates.images.length > 0 ? { images: updates.images.slice(0, 6) } : {}),
       ...(Array.isArray(updates.videos) ? { videos: updates.videos.slice(0, 3) } : {}),
       ...(updates.sellerPaymentQr !== undefined ? { sellerPaymentQr: qrCheck.value || undefined } : {}),
+      ...(patchUpiRaw !== undefined ? { sellerUpiId: patchUpiRaw || undefined } : {}),
       originalPrice: nextOriginalPrice,
       price: nextPrice,
       ...(updates.negotiable !== undefined ? { negotiable: Boolean(updates.negotiable) } : {}),
@@ -1868,7 +1870,7 @@ async function startServer() {
     return res.json({ ok: true, negotiation: updated, state: buildScopedStateForUser(user) });
   });
 
-  // --- Seller Payment QR Code & Payout Account Onboarding ---
+  // --- Seller UPI ID & Payment QR Setup ---
   app.post('/api/seller/payment-qr', requireAuth, (req: AuthedRequest, res) => {
     try {
       const user = req.authUser!;
@@ -1877,7 +1879,7 @@ async function startServer() {
         (a) => a.email.toLowerCase() === user.email.toLowerCase()
       );
       if (!existingAcc) {
-        return res.status(404).json({ ok: false, error: 'Account not found.' });
+        return res.status(401).json({ ok: false, error: 'Account session invalid. Please sign in again.' });
       }
 
       const qrCheck = sanitizeSafeImageDataUrl(body.paymentQrImage);
@@ -1900,7 +1902,7 @@ async function startServer() {
       if (!clearQr && !nextQrImage && !upiVpa) {
         return res.status(400).json({
           ok: false,
-          error: 'Please upload your Payment QR Code image or enter your UPI ID.',
+          error: 'Please enter your verified UPI ID or upload your Payment QR Code image.',
         });
       }
 
@@ -1908,19 +1910,17 @@ async function startServer() {
       const legalName = String(body.legalName || prevPayout?.legalName || user.name).trim() || user.name;
       const payoutAccount: SellerPayoutAccount = {
         legalName,
-        bankAccountLast4: prevPayout?.bankAccountLast4,
-        ifscCode: prevPayout?.ifscCode,
         upiVpa: upiVpa || undefined,
         paymentQrImage: nextQrImage,
-        qrUpdatedAt: nextQrImage ? nowStamp() : undefined,
-        razorpayAccountId: prevPayout?.razorpayAccountId,
-        status: prevPayout?.status || 'not_connected',
-        routeVerified: Boolean(prevPayout?.routeVerified),
+        qrUpdatedAt: nextQrImage || upiVpa ? nowStamp() : undefined,
+        status: nextQrImage ? 'qr_active' : upiVpa ? 'upi_active' : 'not_connected',
         lastCheckedAt: nowStamp(),
-        statusNote: nextQrImage
-          ? 'Seller Payment QR Code is active. Buyers can scan & pay directly via GPay, PhonePe, Paytm, or any UPI app.'
+        statusNote: upiVpa && nextQrImage
+          ? `UPI ID (${upiVpa}) & Payment QR active. Exact-amount UPI QR codes generated for buyers automatically.`
           : upiVpa
-          ? `Seller UPI ID (${upiVpa}) active for direct scan & pay QR generation.`
+          ? `Verified UPI ID (${upiVpa}) active. Exact-amount UPI QR codes generated for buyers automatically.`
+          : nextQrImage
+          ? 'Seller Payment QR Code is active. Buyers can scan & pay directly via any UPI app.'
           : 'Seller Payment QR removed.',
       };
 
@@ -1941,282 +1941,12 @@ async function startServer() {
         state: buildScopedStateForUser(toSessionUser(updatedAcc)),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to save Payment QR Code.';
+      const msg = err instanceof Error ? err.message : 'Unable to save UPI Payment details.';
       return res.status(500).json({ ok: false, error: msg });
     }
   });
 
-  app.post('/api/seller/payout-account', requireAuth, async (req: AuthedRequest, res) => {
-    try {
-      const user = req.authUser!;
-      const body = req.body || {};
-      const legalName = String(body.legalName || user.name).trim();
-      const rawAccountNumber = String(body.bankAccountNumber || '').replace(/\s+/g, '');
-      const ifscCode = String(body.ifscCode || '').trim().toUpperCase();
-      const upiVpa = String(body.upiVpa || '').trim();
-      const suppliedAccountId = String(body.razorpayAccountId || '').trim();
-
-      const existingAcc = campusState.registeredAccounts.find(
-        (a) => a.email.toLowerCase() === user.email.toLowerCase()
-      );
-      if (!existingAcc) {
-        return res.status(404).json({ ok: false, error: 'Account not found.' });
-      }
-
-      const qrCheck = sanitizeSafeImageDataUrl(body.paymentQrImage);
-      if (qrCheck.ok === false) {
-        return res.status(400).json({ ok: false, error: qrCheck.error });
-      }
-
-      if (legalName.length < 2) {
-        return res.status(400).json({ ok: false, error: 'Account holder legal name is required.' });
-      }
-
-      const hasBankInput = Boolean(rawAccountNumber || ifscCode);
-      if (hasBankInput && !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifscCode)) {
-        return res.status(400).json({
-          ok: false,
-          error: 'Enter a valid 11-character bank IFSC code (e.g. SBIN0001234).',
-        });
-      }
-
-      let last4 = existingAcc.payoutAccount?.bankAccountLast4 || undefined;
-      if (rawAccountNumber) {
-        if (!/^[0-9]{9,18}$/.test(rawAccountNumber)) {
-          return res.status(400).json({
-            ok: false,
-            error: 'Bank account number must be 9 to 18 digits.',
-          });
-        }
-        last4 = rawAccountNumber.slice(-4);
-      }
-
-      if (upiVpa && !/^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(upiVpa)) {
-        return res.status(400).json({ ok: false, error: 'Enter a valid UPI ID (e.g. name@okaxis) or leave blank.' });
-      }
-      if (suppliedAccountId && !/^acc_[A-Za-z0-9]+$/.test(suppliedAccountId)) {
-        return res.status(400).json({
-          ok: false,
-          error: 'Razorpay Linked Account ID must start with "acc_".',
-        });
-      }
-
-      const nextQrImage =
-        qrCheck.value !== undefined ? qrCheck.value || undefined : existingAcc.payoutAccount?.paymentQrImage;
-
-      if (!last4 && !nextQrImage && !upiVpa) {
-        return res.status(400).json({
-          ok: false,
-          error: 'Please upload your Payment QR Code, enter a UPI ID, or provide your bank account details.',
-        });
-      }
-
-      const cfg = getRazorpayConfig();
-      let razorpayAccountId = suppliedAccountId || existingAcc.payoutAccount?.razorpayAccountId;
-      let status: SellerPayoutStatus = existingAcc.payoutAccount?.status || 'not_connected';
-      let routeVerified = Boolean(existingAcc.payoutAccount?.routeVerified);
-      let statusNote = nextQrImage
-        ? 'Seller Payment QR Code saved & active for direct buyer UPI scan & pay.'
-        : 'Payment profile saved safely.';
-
-      if (last4 && cfg.configured && cfg.routeEnabled) {
-        status = 'pending_kyc';
-        routeVerified = false;
-        const authHeader = Buffer.from(`${cfg.keyId}:${cfg.keySecret}`).toString('base64');
-
-        if (razorpayAccountId) {
-          try {
-            const checkRes = await fetch(
-              `https://api.razorpay.com/v2/accounts/${encodeURIComponent(razorpayAccountId)}`,
-              { headers: { Authorization: `Basic ${authHeader}` } }
-            );
-            const checkData = (await checkRes.json()) as {
-              id?: string;
-              status?: string;
-              error?: { description?: string };
-            };
-            if (checkRes.ok && checkData.id) {
-              status = mapRazorpayAccountStatus(checkData.status);
-              routeVerified = status === 'activated';
-              statusNote = routeVerified
-                ? `Verified Razorpay Route Linked Account (${checkData.id}). Online buyer payments split directly to this seller.`
-                : `Razorpay Route account ${checkData.id} status is "${checkData.status || 'created'}". Complete seller KYC in Razorpay Route Dashboard to enable direct transfers.`;
-            } else {
-              statusNote =
-                checkData?.error?.description ||
-                `Could not verify Razorpay account ${razorpayAccountId}. Ensure the Linked Account ID belongs to this merchant.`;
-            }
-          } catch {
-            statusNote = 'Could not reach Razorpay Route API to verify account status right now.';
-          }
-        } else if (rawAccountNumber) {
-          try {
-            const createRes = await fetch('https://api.razorpay.com/v2/accounts', {
-              method: 'POST',
-              headers: {
-                Authorization: `Basic ${authHeader}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                email: existingAcc.email,
-                phone: existingAcc.phone.replace(/[^0-9+]/g, '') || '9000000000',
-                type: 'route',
-                legal_business_name: legalName,
-                business_type: 'individual',
-                contact_name: legalName,
-                profile: {
-                  category: 'education',
-                  subcategory: 'college_campus',
-                  addresses: {
-                    registered: {
-                      street1: 'PSG Institute of Technology and Applied Research',
-                      street2: 'Avinashi Road, Neelambur',
-                      city: 'Coimbatore',
-                      state: 'TAMIL NADU',
-                      postal_code: '641062',
-                      country: 'IN',
-                    },
-                  },
-                },
-                notes: {
-                  campusUserId: existingAcc.id,
-                  department: existingAcc.department,
-                },
-              }),
-            });
-            const createData = (await createRes.json()) as {
-              id?: string;
-              status?: string;
-              error?: { description?: string };
-            };
-            if (createRes.ok && createData.id) {
-              razorpayAccountId = createData.id;
-              status = mapRazorpayAccountStatus(createData.status);
-              routeVerified = status === 'activated';
-              statusNote = routeVerified
-                ? `Linked Account ${createData.id} created & activated on Razorpay Route.`
-                : `Linked Account ${createData.id} created on Razorpay Route (status: ${createData.status || 'created'}). Complete bank/PAN KYC approval in Razorpay Route before direct transfers go live.`;
-            } else {
-              statusNote =
-                createData?.error?.description ||
-                'Razorpay Route Linked Account creation requires Route feature approval & KYC on the platform Razorpay merchant account.';
-            }
-          } catch {
-            statusNote =
-              'Unable to contact Razorpay Route API. Masked payout profile saved locally pending Route KYC verification.';
-          }
-        }
-      } else if (last4) {
-        status = 'pending_kyc';
-        statusNote = nextQrImage
-          ? 'Payment QR Code & masked bank profile saved.'
-          : 'Bank details saved & masked.';
-      }
-
-      const payoutAccount: SellerPayoutAccount = {
-        legalName,
-        bankAccountLast4: last4,
-        ifscCode: ifscCode || existingAcc.payoutAccount?.ifscCode,
-        upiVpa: upiVpa || undefined,
-        paymentQrImage: nextQrImage,
-        qrUpdatedAt: nextQrImage ? nowStamp() : undefined,
-        razorpayAccountId: razorpayAccountId || undefined,
-        status,
-        routeVerified,
-        lastCheckedAt: nowStamp(),
-        statusNote,
-      };
-
-      campusState.registeredAccounts = campusState.registeredAccounts.map((acc) =>
-        acc.email.toLowerCase() === existingAcc.email.toLowerCase() ? { ...acc, payoutAccount } : acc
-      );
-
-      persistState();
-      broadcastUpdate('resources');
-
-      const updatedAcc = campusState.registeredAccounts.find(
-        (a) => a.email.toLowerCase() === existingAcc.email.toLowerCase()
-      )!;
-      return res.json({
-        ok: true,
-        payoutAccount: maskPayoutAccount(payoutAccount),
-        updatedUser: toSessionUser(updatedAcc),
-        state: buildScopedStateForUser(toSessionUser(updatedAcc)),
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to save payout account.';
-      return res.status(500).json({ ok: false, error: msg });
-    }
-  });
-
-  app.post('/api/admin/sellers/:email/payout-status', requireAdmin, async (req: AuthedRequest, res) => {
-    const targetEmail = String(req.params.email || '').trim().toLowerCase();
-    const targetAcc = campusState.registeredAccounts.find((a) => a.email.toLowerCase() === targetEmail);
-    if (!targetAcc || !targetAcc.payoutAccount) {
-      return res.status(404).json({ ok: false, error: 'Seller payout account not found.' });
-    }
-
-    const cfg = getRazorpayConfig();
-    if (!cfg.configured || !cfg.routeEnabled || !targetAcc.payoutAccount.razorpayAccountId) {
-      return res.status(400).json({
-        ok: false,
-        error:
-          'Seller must have a Razorpay Linked Account ID (acc_...) and RAZORPAY_ROUTE_ENABLED=true to verify with Razorpay Route API.',
-      });
-    }
-
-    try {
-      const authHeader = Buffer.from(`${cfg.keyId}:${cfg.keySecret}`).toString('base64');
-      const rzpRes = await fetch(
-        `https://api.razorpay.com/v2/accounts/${encodeURIComponent(targetAcc.payoutAccount.razorpayAccountId)}`,
-        { headers: { Authorization: `Basic ${authHeader}` } }
-      );
-      const data = (await rzpRes.json()) as {
-        id?: string;
-        status?: string;
-        error?: { description?: string };
-      };
-      if (!rzpRes.ok || !data.id) {
-        return res.status(400).json({
-          ok: false,
-          error: data?.error?.description || 'Failed to fetch account status from Razorpay Route.',
-        });
-      }
-
-      const nextStatus = mapRazorpayAccountStatus(data.status);
-      const nextPayout: SellerPayoutAccount = {
-        ...targetAcc.payoutAccount,
-        status: nextStatus,
-        routeVerified: nextStatus === 'activated',
-        lastCheckedAt: nowStamp(),
-        statusNote:
-          nextStatus === 'activated'
-            ? `Razorpay Route Linked Account ${data.id} is activated for direct seller settlement.`
-            : `Razorpay Route status: ${data.status || 'created'}. Seller KYC still required before direct transfers.`,
-      };
-
-      campusState.registeredAccounts = campusState.registeredAccounts.map((acc) =>
-        acc.email.toLowerCase() === targetEmail ? { ...acc, payoutAccount: nextPayout } : acc
-      );
-      persistState();
-      broadcastUpdate('resources');
-
-      return res.json({ ok: true, payoutAccount: maskPayoutAccount(nextPayout) });
-    } catch {
-      return res.status(502).json({ ok: false, error: 'Could not connect to Razorpay Route API.' });
-    }
-  });
-
-  // --- Payment Gateway Config, Orders, Verification, Webhook ---
-  app.get('/api/payments/config', requireAuth, (_req: AuthedRequest, res) => {
-    const cfg = getRazorpayConfig();
-    res.json({
-      ok: true,
-      razorpayConfigured: cfg.configured,
-      routeEnabled: cfg.routeEnabled,
-      mode: cfg.mode,
-    });
-  });
+  // --- QR-Based UPI Payments & Campus Handover ---
 
   app.post('/api/payments/create-order', requireAuth, async (req: AuthedRequest, res) => {
     try {
@@ -2330,13 +2060,23 @@ async function startServer() {
       const sellerPayout = sellerAcc?.payoutAccount;
       const listingObj = campusState.resources.find((r) => r.id === resourceId);
       const effectiveSellerQr = listingObj?.sellerPaymentQr || sellerPayout?.paymentQrImage;
-      const effectiveSellerUpi = sellerPayout?.upiVpa;
+      const effectiveSellerUpi = listingObj?.sellerUpiId || sellerPayout?.upiVpa;
 
       const isUpiOnlineMethod =
         paymentMethod === 'Google Pay (GPay)' ||
         paymentMethod === 'PhonePe' ||
         paymentMethod === 'Paytm' ||
         paymentMethod === 'BHIM / Other UPI';
+
+      const isCampusOffline =
+        paymentMethod === 'Cash on Campus Handover' || paymentMethod === 'Mutual Deal (Settle with Owner)';
+
+      if (!isUpiOnlineMethod && !isCampusOffline) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Only UPI QR payment (GPay, PhonePe, Paytm, BHIM UPI) or Campus Handover is supported.',
+        });
+      }
 
       // Prevent duplicate active or already-paid orders for same buyer + resource/fine
       const now = Date.now();
@@ -2346,74 +2086,58 @@ async function startServer() {
           o.actionType === actionType &&
           (actionType === 'Fine' ? o.fineTxId === fineTxId : o.resourceId === resourceId) &&
           (o.status === 'Paid' ||
-            o.status === 'Pending Verification' ||
+            o.status === 'Verification Pending' ||
             ((o.status === 'Created' || o.status === 'Pending') && o.expiresAt > now))
       );
       if (duplicate) {
         if (duplicate.status === 'Paid') {
           return res.status(409).json({ ok: false, error: 'Payment has already been completed for this item.' });
         }
-        if (duplicate.status === 'Pending Verification') {
+        if (duplicate.status === 'Verification Pending') {
           return res.json({
             ok: true,
             reused: true,
             order: duplicate,
-            sellerQr:
-              duplicate.gateway === 'seller_qr'
-                ? {
-                    qrImage: duplicate.sellerQrImage,
-                    upiVpa: duplicate.sellerUpiId,
-                    sellerName,
-                    amountInr: duplicate.amountInr,
-                  }
-                : undefined,
+            sellerQr: {
+              qrImage: duplicate.sellerQrImage || effectiveSellerQr,
+              upiVpa: duplicate.sellerUpiId || effectiveSellerUpi,
+              upiUri:
+                duplicate.sellerUpiId || effectiveSellerUpi
+                  ? buildUpiPaymentUri(
+                      (duplicate.sellerUpiId || effectiveSellerUpi)!,
+                      sellerName,
+                      duplicate.amountInr,
+                      duplicate.id,
+                      resourceName
+                    )
+                  : undefined,
+              sellerName,
+              amountInr: duplicate.amountInr,
+            },
           });
         }
-        if (duplicate.paymentMethod === paymentMethod && duplicate.amountInr === amountInr) {
-          if (duplicate.gateway === 'seller_qr') {
-            // Refresh seller QR image if seller updated it
-            if (effectiveSellerQr && !duplicate.sellerQrImage) duplicate.sellerQrImage = effectiveSellerQr;
-            if (effectiveSellerUpi && !duplicate.sellerUpiId) duplicate.sellerUpiId = effectiveSellerUpi;
-            return res.json({
-              ok: true,
-              reused: true,
-              order: duplicate,
-              sellerQr: {
-                qrImage: duplicate.sellerQrImage,
-                upiVpa: duplicate.sellerUpiId,
-                sellerName,
-                amountInr: duplicate.amountInr,
-              },
-            });
-          }
-          const cfg = getRazorpayConfig();
+        if (duplicate.amountInr === amountInr && isUpiOnlineMethod && duplicate.gateway === 'seller_qr') {
+          duplicate.paymentMethod = paymentMethod;
+          if (effectiveSellerQr) duplicate.sellerQrImage = effectiveSellerQr;
+          if (effectiveSellerUpi) duplicate.sellerUpiId = effectiveSellerUpi;
+          persistState();
           return res.json({
             ok: true,
             reused: true,
             order: duplicate,
-            razorpay:
-              duplicate.gateway === 'razorpay' && cfg.configured
-                ? {
-                    keyId: cfg.keyId,
-                    orderId: duplicate.gatewayOrderId,
-                    amount: duplicate.amountPaise,
-                    currency: 'INR',
-                    name: 'RE:SOURCE · PSG iTech',
-                    description: `${actionType}: ${resourceName} (Seller: ${sellerName})`,
-                    prefill: {
-                      name: buyer.name,
-                      email: buyer.email,
-                      contact: buyerPhone.replace(/\s+/g, ''),
-                    },
-                  }
+            sellerQr: {
+              qrImage: duplicate.sellerQrImage,
+              upiVpa: duplicate.sellerUpiId,
+              upiUri: duplicate.sellerUpiId
+                ? buildUpiPaymentUri(duplicate.sellerUpiId, sellerName, duplicate.amountInr, duplicate.id, resourceName)
                 : undefined,
+              sellerName,
+              amountInr: duplicate.amountInr,
+            },
           });
         }
         duplicate.status = 'Cancelled';
       }
-
-      const isCampusOffline =
-        paymentMethod === 'Cash on Campus Handover' || paymentMethod === 'Mutual Deal (Settle with Owner)';
 
       if (isCampusOffline) {
         const orderId = `ord-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
@@ -2542,153 +2266,24 @@ async function startServer() {
         return res.json({ ok: true, order: handoverOrder, state: buildScopedStateForUser(buyer) });
       }
 
-      // Seller Uploaded QR Code / UPI Direct Scan & Pay (GPay, PhonePe, Paytm, BHIM UPI)
-      if (isUpiOnlineMethod && (effectiveSellerQr || effectiveSellerUpi)) {
-        const qrOrderId = `ord-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
-        const qrOrder: PaymentOrder = {
-          id: qrOrderId,
-          gateway: 'seller_qr',
-          sellerQrImage: effectiveSellerQr,
-          sellerUpiId: effectiveSellerUpi,
-          actionType,
-          resourceId: resourceId || fineTxId || '',
-          resourceName,
-          negotiationId,
-          fineTxId,
-          buyerId: buyer.id,
-          buyerEmail: buyer.email,
-          buyerName: buyer.name,
-          sellerId,
-          sellerEmail,
-          sellerName,
-          listedPriceInr,
-          amountInr,
-          amountPaise: amountInr * 100,
-          paymentMethod,
-          status: 'Pending',
-          settlementSellerId: sellerId,
-          settlementSellerName: sellerName,
-          settlementSellerEmail: sellerEmail,
-          settlementMode: 'seller_qr_direct',
-          settlementStatus: 'Awaiting Seller Confirmation',
-          settlementNote: `Direct UPI QR scan & pay to ${sellerName}. Seller confirms receipt after checking UPI app.`,
-          rentDuration: actionType === 'Rent' ? `${rentWeeks} Week(s)` : undefined,
-          rentReturnDate,
-          rentMutualNote,
-          buyerPhone,
-          buyerWhatsapp,
-          createdAt: nowStamp(),
-          expiresAt: now + 15 * 60 * 1000,
-        };
-        campusState.paymentOrders = [qrOrder, ...campusState.paymentOrders];
-        persistState();
-
-        return res.json({
-          ok: true,
-          order: qrOrder,
-          sellerQr: {
-            qrImage: effectiveSellerQr,
-            upiVpa: effectiveSellerUpi,
-            sellerName,
-            amountInr,
-          },
-        });
-      }
-
-      // If no seller QR was uploaded, check Razorpay credentials before failing with helpful prompt
-      const cfg = getRazorpayConfig();
-      if (!cfg.configured) {
-        return res.status(isUpiOnlineMethod ? 400 : 503).json({
+      // Seller UPI ID & QR Code Scan & Pay (Google Pay, PhonePe, Paytm, BHIM / Any UPI)
+      if (!effectiveSellerQr && !effectiveSellerUpi) {
+        return res.status(400).json({
           ok: false,
-          missingSellerQr: isUpiOnlineMethod && !effectiveSellerQr && !effectiveSellerUpi,
-          missingGatewayConfig: !cfg.configured,
-          missingVars: ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET'],
-          error:
-            isUpiOnlineMethod && !effectiveSellerQr && !effectiveSellerUpi
-              ? `${sellerName} hasn't uploaded their Payment QR Code yet. You can notify ${sellerName} to upload their QR Code in Dashboard, or switch to Campus Cash Handover.`
-              : 'Online Card/NetBanking gateway is not configured yet. Ask the seller to upload their UPI Payment QR Code or use Campus Handover.',
+          missingSellerQr: true,
+          error: `${sellerName} hasn't set up their UPI ID or Payment QR Code yet. Notify ${sellerName} to add their UPI ID / QR in Dashboard, or use Campus Cash Handover.`,
         });
       }
 
-      const amountPaise = Math.round(amountInr * 100);
-      const localOrderId = `ord-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
-      const authHeader = Buffer.from(`${cfg.keyId}:${cfg.keySecret}`).toString('base64');
-
-      const sellerCanReceiveRouteTransfer = Boolean(
-        cfg.routeEnabled && sellerPayout?.routeVerified && sellerPayout?.razorpayAccountId
-      );
-
-      const settlementMode: SettlementMode = sellerCanReceiveRouteTransfer
-        ? 'razorpay_route_transfer'
-        : 'marketplace_escrow';
-      const settlementStatus: SettlementStatus = sellerCanReceiveRouteTransfer ? 'Pending' : 'Awaiting Seller KYC';
-      const settlementNote = sellerCanReceiveRouteTransfer
-        ? `Razorpay Route split transfer linked to seller ${sellerName} (${sellerPayout!.razorpayAccountId}).`
-        : `Collected via RE:SOURCE marketplace Razorpay order for ${sellerName}. Direct automated payout requires seller Razorpay Route onboarding & KYC approval (settled via marketplace payout until verified).`;
-
-      const orderBody: Record<string, unknown> = {
-        amount: amountPaise,
-        currency: 'INR',
-        receipt: localOrderId,
-        notes: {
-          localOrderId,
-          actionType,
-          resourceId: resourceId || fineTxId || '',
-          buyerEmail: buyer.email,
-          sellerId,
-          sellerEmail: sellerEmail || '',
-          sellerName,
-          paymentMethod,
-          settlementMode,
-          ...(negotiationId ? { negotiationId } : {}),
-        },
-      };
-
-      if (sellerCanReceiveRouteTransfer && sellerPayout?.razorpayAccountId) {
-        orderBody.transfers = [
-          {
-            account: sellerPayout.razorpayAccountId,
-            amount: amountPaise,
-            currency: 'INR',
-            notes: {
-              localOrderId,
-              resourceId: resourceId || fineTxId || '',
-              sellerEmail: sellerEmail || '',
-              sellerName,
-            },
-            on_hold: false,
-          },
-        ];
-      }
-
-      const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${authHeader}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(orderBody),
-      });
-
-      const rzpData = (await rzpRes.json()) as {
-        id?: string;
-        amount?: number;
-        currency?: string;
-        transfers?: Array<{ id?: string }>;
-        error?: { description?: string };
-      };
-
-      if (!rzpRes.ok || !rzpData.id) {
-        return res.status(502).json({
-          ok: false,
-          error: rzpData?.error?.description || 'Failed to create payment gateway order with Razorpay.',
-        });
-      }
-
-      const newOrder: PaymentOrder = {
-        id: localOrderId,
-        gateway: 'razorpay',
-        gatewayOrderId: rzpData.id,
+      const qrOrderId = `ord-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+      const upiUri = effectiveSellerUpi
+        ? buildUpiPaymentUri(effectiveSellerUpi, sellerName, amountInr, qrOrderId, resourceName)
+        : undefined;
+      const qrOrder: PaymentOrder = {
+        id: qrOrderId,
+        gateway: 'seller_qr',
+        sellerQrImage: effectiveSellerQr,
+        sellerUpiId: effectiveSellerUpi,
         actionType,
         resourceId: resourceId || fineTxId || '',
         resourceName,
@@ -2702,44 +2297,35 @@ async function startServer() {
         sellerName,
         listedPriceInr,
         amountInr,
-        amountPaise,
+        amountPaise: amountInr * 100,
         paymentMethod,
         status: 'Pending',
         settlementSellerId: sellerId,
         settlementSellerName: sellerName,
         settlementSellerEmail: sellerEmail,
-        settlementMode,
-        settlementStatus,
-        settlementNote,
-        razorpayAccountId: sellerCanReceiveRouteTransfer ? sellerPayout?.razorpayAccountId : undefined,
-        razorpayTransferId: rzpData.transfers?.[0]?.id,
+        settlementMode: 'seller_qr_direct',
+        settlementStatus: 'Pending',
+        settlementNote: `Direct UPI QR payment to ${sellerName}${effectiveSellerUpi ? ` (${effectiveSellerUpi})` : ''}. Pending buyer UTR & seller/admin verification.`,
         rentDuration: actionType === 'Rent' ? `${rentWeeks} Week(s)` : undefined,
         rentReturnDate,
         rentMutualNote,
         buyerPhone,
         buyerWhatsapp,
         createdAt: nowStamp(),
-        expiresAt: now + 10 * 60 * 1000,
+        expiresAt: now + 15 * 60 * 1000,
       };
-
-      campusState.paymentOrders = [newOrder, ...campusState.paymentOrders];
+      campusState.paymentOrders = [qrOrder, ...campusState.paymentOrders];
       persistState();
 
       return res.json({
         ok: true,
-        order: newOrder,
-        razorpay: {
-          keyId: cfg.keyId,
-          orderId: rzpData.id,
-          amount: amountPaise,
-          currency: 'INR',
-          name: 'RE:SOURCE · PSG iTech',
-          description: `${actionType}: ${resourceName} (Seller: ${sellerName})`,
-          prefill: {
-            name: buyer.name,
-            email: buyer.email,
-            contact: buyerPhone.replace(/\s+/g, ''),
-          },
+        order: qrOrder,
+        sellerQr: {
+          qrImage: effectiveSellerQr,
+          upiVpa: effectiveSellerUpi,
+          upiUri,
+          sellerName,
+          amountInr,
         },
       });
     } catch (err) {
@@ -2748,119 +2334,14 @@ async function startServer() {
     }
   });
 
-  app.post('/api/payments/verify', requireAuth, async (req: AuthedRequest, res) => {
-    try {
-      const buyer = req.authUser!;
-      const orderId = String(req.body?.orderId || '');
-      const razorpayOrderId = String(req.body?.razorpay_order_id || '');
-      const razorpayPaymentId = String(req.body?.razorpay_payment_id || '');
-      const razorpaySignature = String(req.body?.razorpay_signature || '');
-
-      const order = campusState.paymentOrders.find((o) => o.id === orderId);
-      if (!order) {
-        return res.status(404).json({ ok: false, error: 'Payment order not found.' });
-      }
-      if (order.buyerEmail.toLowerCase() !== buyer.email.toLowerCase()) {
-        return res.status(403).json({ ok: false, error: 'Forbidden: Order belongs to another user.' });
-      }
-      if (order.status === 'Paid') {
-        return res.json({ ok: true, order, state: buildScopedStateForUser(buyer) });
-      }
-      if (Date.now() > order.expiresAt) {
-        order.status = 'Timed Out';
-        persistState();
-        return res.status(408).json({ ok: false, error: 'Payment session timed out. Please initiate a fresh order.' });
-      }
-
-      const cfg = getRazorpayConfig();
-      if (!cfg.configured) {
-        return res.status(503).json({ ok: false, error: 'Payment gateway secret is not configured.' });
-      }
-
-      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature || razorpayOrderId !== order.gatewayOrderId) {
-        return res.status(400).json({ ok: false, error: 'Invalid payment verification payload.' });
-      }
-
-      const expectedSig = crypto
-        .createHmac('sha256', cfg.keySecret)
-        .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-        .digest('hex');
-
-      if (!safeTimingEqualHex(expectedSig, razorpaySignature)) {
-        order.status = 'Failed';
-        order.failureReason = 'Gateway signature mismatch.';
-        persistState();
-        return res.status(400).json({ ok: false, error: 'Payment signature verification failed.' });
-      }
-
-      // Confirm real payment status directly with Razorpay server API
-      const authHeader = Buffer.from(`${cfg.keyId}:${cfg.keySecret}`).toString('base64');
-      const rzpPayRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}`, {
-        headers: { Authorization: `Basic ${authHeader}` },
-      });
-      const rzpPayData = (await rzpPayRes.json()) as {
-        id?: string;
-        order_id?: string;
-        amount?: number;
-        status?: string;
-        error_description?: string;
-      };
-
-      if (
-        !rzpPayRes.ok ||
-        rzpPayData.order_id !== order.gatewayOrderId ||
-        rzpPayData.amount !== order.amountPaise ||
-        (rzpPayData.status !== 'captured' && rzpPayData.status !== 'authorized')
-      ) {
-        order.status = rzpPayData.status === 'failed' ? 'Failed' : 'Pending';
-        order.failureReason = rzpPayData.error_description || `Gateway status: ${rzpPayData.status || 'unknown'}`;
-        persistState();
-        return res.status(402).json({
-          ok: false,
-          status: order.status,
-          error: order.failureReason,
-        });
-      }
-
-      // If this was a Razorpay Route order, try querying the Route transfers attached to the order/payment
-      let transferId = order.razorpayTransferId;
-      if (!transferId && order.settlementMode === 'razorpay_route_transfer' && order.gatewayOrderId) {
-        try {
-          const trRes = await fetch(
-            `https://api.razorpay.com/v1/orders/${encodeURIComponent(order.gatewayOrderId)}/transfers`,
-            { headers: { Authorization: `Basic ${authHeader}` } }
-          );
-          if (trRes.ok) {
-            const trData = (await trRes.json()) as { items?: Array<{ id?: string }> };
-            transferId = trData?.items?.[0]?.id || transferId;
-          }
-        } catch {
-          // Non-fatal: webhook transfer.processed will update transfer ID asynchronously
-        }
-      }
-
-      const result = finalizePaidOrder(order, razorpayPaymentId, transferId);
-      broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
-
-      return res.json({
-        ok: true,
-        order: result.order,
-        transaction: result.tx,
-        state: buildScopedStateForUser(buyer),
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Payment verification failed.';
-      return res.status(500).json({ ok: false, error: msg });
-    }
-  });
-
-  // Buyer submits UPI Transaction / UTR proof after scanning Seller QR Code
+  // Buyer submits UPI Transaction / UTR proof after paying Seller QR Code (marks Verification Pending — NEVER auto-Paid)
   app.post('/api/payments/qr-submit', requireAuth, (req: AuthedRequest, res) => {
     try {
       const buyer = req.authUser!;
       const orderId = String(req.body?.orderId || '');
       const rawRef = String(req.body?.upiTransactionRef || '').trim();
       const upiTransactionRef = rawRef.replace(/\s+/g, '');
+      const submittedMethod = req.body?.paymentMethod as PaymentMethod | undefined;
 
       const order = campusState.paymentOrders.find((o) => o.id === orderId);
       if (!order) {
@@ -2875,7 +2356,7 @@ async function startServer() {
       if (order.status === 'Paid') {
         return res.json({ ok: true, order, state: buildScopedStateForUser(buyer) });
       }
-      if (Date.now() > order.expiresAt && order.status !== 'Pending Verification') {
+      if (Date.now() > order.expiresAt && order.status !== 'Verification Pending') {
         order.status = 'Timed Out';
         persistState();
         return res.status(408).json({ ok: false, error: 'QR payment session expired. Please initiate a fresh order.' });
@@ -2883,7 +2364,22 @@ async function startServer() {
       if (!/^[A-Za-z0-9._-]{6,64}$/.test(upiTransactionRef)) {
         return res.status(400).json({
           ok: false,
-          error: 'Enter a valid UPI Transaction ID / UTR reference number (at least 6 letters/digits from your payment app).',
+          error: 'Enter a valid UPI Transaction ID / UTR reference number (6–64 letters/digits from your UPI app).',
+        });
+      }
+
+      // Prevent reuse of an already-submitted UTR/RRN across different orders
+      const duplicateUtr = campusState.paymentOrders.find(
+        (o) =>
+          o.id !== order.id &&
+          o.upiTransactionRef &&
+          o.upiTransactionRef.toLowerCase() === upiTransactionRef.toLowerCase() &&
+          (o.status === 'Verification Pending' || o.status === 'Paid')
+      );
+      if (duplicateUtr) {
+        return res.status(409).json({
+          ok: false,
+          error: 'This UTR / Transaction Reference is already used on another order. Please check your UPI app receipt.',
         });
       }
 
@@ -2892,12 +2388,19 @@ async function startServer() {
         return res.status(400).json({ ok: false, error: proofCheck.error });
       }
 
-      order.status = 'Pending Verification';
+      if (
+        submittedMethod &&
+        ['Google Pay (GPay)', 'PhonePe', 'Paytm', 'BHIM / Other UPI'].includes(submittedMethod)
+      ) {
+        order.paymentMethod = submittedMethod;
+      }
+
+      order.status = 'Verification Pending';
       order.upiTransactionRef = upiTransactionRef;
       if (proofCheck.value) order.paymentProofImage = proofCheck.value;
       order.settlementMode = 'seller_qr_direct';
-      order.settlementStatus = 'Awaiting Seller Confirmation';
-      order.settlementNote = `Buyer submitted UTR ${upiTransactionRef} after scanning ${order.sellerName}'s QR Code. Waiting for seller confirmation.`;
+      order.settlementStatus = 'Verification Pending';
+      order.settlementNote = `Buyer submitted UTR ${upiTransactionRef} after scanning ${order.sellerName}'s QR Code. Waiting for seller or admin verification.`;
 
       if (order.actionType === 'Fine' && order.fineTxId) {
         order.transactionId = order.fineTxId;
@@ -2909,10 +2412,10 @@ async function startServer() {
                 paymentMethod: order.paymentMethod,
                 paymentReference: upiTransactionRef,
                 paymentProofImage: order.paymentProofImage,
-                paymentStatus: 'Pending Verification',
-                settlementStatus: 'Awaiting Seller Confirmation',
+                paymentStatus: 'Verification Pending',
+                settlementStatus: 'Verification Pending',
                 settlementNote: order.settlementNote,
-                status: `QR Fine Proof Submitted (UTR: ${upiTransactionRef}) · Awaiting Seller Confirmation`,
+                status: `Verification Pending (UTR: ${upiTransactionRef})`,
               }
             : t
         );
@@ -2941,15 +2444,15 @@ async function startServer() {
           paymentReference: upiTransactionRef,
           paymentProofImage: order.paymentProofImage,
           paymentOrderId: order.id,
-          paymentStatus: 'Pending Verification',
+          paymentStatus: 'Verification Pending',
           settlementSellerId: order.settlementSellerId || order.sellerId,
           settlementSellerName: order.settlementSellerName || order.sellerName,
           settlementSellerEmail: order.settlementSellerEmail || order.sellerEmail,
           settlementMode: 'seller_qr_direct',
-          settlementStatus: 'Awaiting Seller Confirmation',
+          settlementStatus: 'Verification Pending',
           settlementNote: order.settlementNote,
           negotiationId: order.negotiationId,
-          status: `QR Paid (UTR: ${upiTransactionRef}) · Awaiting Seller Confirmation`,
+          status: `Verification Pending (UTR: ${upiTransactionRef})`,
           borrowStatus: order.actionType === 'Rent' ? 'Requested' : undefined,
           rentDuration: order.rentDuration,
           returnDate: order.rentReturnDate || (order.actionType === 'Rent' ? '2026-12-12' : undefined),
@@ -2972,16 +2475,23 @@ async function startServer() {
       }
 
       pushNotification(
-        `${buyer.name} scanned your QR & paid ₹${order.amountInr} for "${order.resourceName}" (UTR: ${upiTransactionRef}). Confirm receipt in Dashboard > Selling History.`,
+        `${buyer.name} paid ₹${order.amountInr} for "${order.resourceName}" via ${order.paymentMethod} (UTR: ${upiTransactionRef}). Verify receipt in Dashboard > Selling History.`,
         order.sellerEmail
       );
+      if (order.sellerEmail && !isMainCreatorEmail(order.sellerEmail)) {
+        pushNotification(
+          `Payment verification pending: ${buyer.name} submitted UTR ${upiTransactionRef} (₹${order.amountInr}) to ${order.sellerName} for "${order.resourceName}".`,
+          ALL_CREATORS[0].email
+        );
+      }
       pushNotification(
-        `Payment proof (UTR: ${upiTransactionRef}) sent to ${order.sellerName} for confirmation.`,
+        `Payment proof (UTR: ${upiTransactionRef}) submitted for "${order.resourceName}". Verification Pending from seller/admin.`,
         order.buyerEmail
       );
 
       persistState();
       broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
+      broadcastUpdate('resources');
       return res.json({
         ok: true,
         order,
@@ -2993,7 +2503,7 @@ async function startServer() {
     }
   });
 
-  // Seller confirms (or rejects) receipt of QR scan payment
+  // Seller or Authorized Admin confirms (Paid) or rejects (Failed) UPI QR payment
   app.post('/api/payments/qr-confirm', requireAuth, (req: AuthedRequest, res) => {
     try {
       const actor = req.authUser!;
@@ -3010,8 +2520,9 @@ async function startServer() {
       const isSeller =
         order.sellerId === actor.id ||
         (Boolean(order.sellerEmail) && order.sellerEmail!.toLowerCase() === actor.email.toLowerCase());
-      if (!isSeller && !isMainCreatorEmail(actor.email)) {
-        return res.status(403).json({ ok: false, error: 'Only the seller can confirm receipt of this QR payment.' });
+      const isAdmin = isMainCreatorEmail(actor.email);
+      if (!isSeller && !isAdmin) {
+        return res.status(403).json({ ok: false, error: 'Only the seller or authorized admin can verify this QR payment.' });
       }
       if (order.gateway !== 'seller_qr') {
         return res.status(400).json({ ok: false, error: 'Order is not a seller QR payment.' });
@@ -3023,10 +2534,13 @@ async function startServer() {
         }
         order.qrConfirmedBySeller = true;
         order.qrConfirmedAt = nowStamp();
+        order.verifiedByEmail = actor.email;
         order.settlementMode = 'seller_qr_direct';
-        order.settlementStatus = 'Confirmed by Seller';
-        order.settlementNote = `Seller ${order.sellerName} confirmed receiving ₹${order.amountInr} directly via ${order.paymentMethod} (UTR: ${order.upiTransactionRef || 'N/A'}).`;
-        const result = finalizePaidOrder(order, order.upiTransactionRef || `QR-${order.id}`);
+        order.settlementStatus = isSeller ? 'Confirmed by Seller' : 'Verified by Admin';
+        order.settlementNote = `${
+          isSeller ? `Seller ${order.sellerName}` : `Admin (${actor.name})`
+        } verified ₹${order.amountInr} received via ${order.paymentMethod} (UTR: ${order.upiTransactionRef || 'N/A'}).`;
+        const result = finalizePaidOrder(order, order.upiTransactionRef || `QR-${order.id}`, actor.email);
         broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
         broadcastUpdate('resources');
         return res.json({
@@ -3038,15 +2552,18 @@ async function startServer() {
       } else {
         order.status = 'Failed';
         order.qrConfirmedBySeller = false;
-        order.failureReason = note || 'Seller could not verify UPI payment receipt yet.';
-        order.settlementStatus = 'Pending';
+        order.verifiedByEmail = actor.email;
+        order.failureReason = note || 'Payment could not be verified on UPI app.';
+        order.settlementStatus = 'Failed';
         if (order.transactionId) {
           campusState.transactions = campusState.transactions.map((t) =>
             t.id === order.transactionId
               ? {
                   ...t,
                   paymentStatus: 'Failed',
-                  status: `Payment Not Confirmed by Seller (${order.upiTransactionRef || 'Check UTR'})`,
+                  settlementStatus: 'Failed',
+                  verifiedByEmail: actor.email,
+                  status: `Payment Verification Failed (${order.upiTransactionRef || 'Check UTR'})`,
                 }
               : t
           );
@@ -3057,7 +2574,7 @@ async function startServer() {
           );
         }
         pushNotification(
-          `${order.sellerName} could not verify your UPI payment (UTR: ${order.upiTransactionRef || 'N/A'}) for "${order.resourceName}". Please contact the seller or retry.`,
+          `UPI payment (UTR: ${order.upiTransactionRef || 'N/A'}) for "${order.resourceName}" was marked Failed. Contact ${order.sellerName} or retry.`,
           order.buyerEmail
         );
         persistState();
@@ -3066,12 +2583,12 @@ async function startServer() {
         return res.json({ ok: true, order, state: buildScopedStateForUser(actor) });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to confirm QR payment.';
+      const msg = err instanceof Error ? err.message : 'Unable to verify QR payment.';
       return res.status(500).json({ ok: false, error: msg });
     }
   });
 
-  // Buyer notifies seller to upload their Payment QR Code
+  // Buyer notifies seller to set up their UPI ID / Payment QR Code
   app.post('/api/payments/request-seller-qr', requireAuth, (req: AuthedRequest, res) => {
     const buyer = req.authUser!;
     const resourceId = String(req.body?.resourceId || '');
@@ -3080,7 +2597,7 @@ async function startServer() {
       return res.status(404).json({ ok: false, error: 'Resource not found.' });
     }
     pushNotification(
-      `${buyer.name} wants to buy "${resObj.name}" online! Upload your Payment QR Code in Dashboard so buyers can scan & pay you directly.`,
+      `${buyer.name} wants to buy "${resObj.name}" via UPI QR! Add your UPI ID or Payment QR Code in Dashboard so buyers can pay you directly.`,
       resObj.sellerEmail
     );
     persistState();
@@ -3097,10 +2614,25 @@ async function startServer() {
     }
     if (order.status !== 'Paid') {
       order.status = 'Cancelled';
+      order.settlementStatus = 'Cancelled';
       order.failureReason = 'Cancelled by buyer.';
+      if (order.transactionId) {
+        campusState.transactions = campusState.transactions.map((t) =>
+          t.id === order.transactionId
+            ? { ...t, paymentStatus: 'Cancelled', settlementStatus: 'Cancelled', status: 'Payment Cancelled by Buyer' }
+            : t
+        );
+      }
+      if (order.actionType === 'Purchase') {
+        campusState.resources = campusState.resources.map((r) =>
+          r.id === order.resourceId && r.status === 'Reserved' ? { ...r, status: 'Available' } : r
+        );
+      }
       persistState();
+      broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
+      broadcastUpdate('resources');
     }
-    return res.json({ ok: true, order });
+    return res.json({ ok: true, order, state: buildScopedStateForUser(buyer) });
   });
 
   app.post('/api/payments/orders/:orderId/fail', requireAuth, (req: AuthedRequest, res) => {
@@ -3112,10 +2644,11 @@ async function startServer() {
     }
     if (order.status !== 'Paid') {
       order.status = 'Failed';
-      order.failureReason = String(req.body?.reason || 'Payment failed at gateway.');
+      order.settlementStatus = 'Failed';
+      order.failureReason = String(req.body?.reason || 'Payment could not be completed.');
       persistState();
     }
-    return res.json({ ok: true, order });
+    return res.json({ ok: true, order, state: buildScopedStateForUser(buyer) });
   });
 
   app.get('/api/payments/orders/:orderId/status', requireAuth, (req: AuthedRequest, res) => {
@@ -3127,122 +2660,10 @@ async function startServer() {
     }
     if ((order.status === 'Pending' || order.status === 'Created') && Date.now() > order.expiresAt) {
       order.status = 'Timed Out';
-      order.failureReason = 'Payment timed out after 10 minutes.';
+      order.failureReason = 'QR payment session timed out after 15 minutes.';
       persistState();
     }
     return res.json({ ok: true, order, state: buildScopedStateForUser(user) });
-  });
-
-  // Real Razorpay Webhook Endpoint (HMAC-SHA256 verified against rawBody) — supports Route events
-  app.post('/api/payments/webhook', (req: AuthedRequest, res) => {
-    const cfg = getRazorpayConfig();
-    if (!cfg.webhookSecret) {
-      return res.status(503).json({ ok: false, error: 'RAZORPAY_WEBHOOK_SECRET not configured.' });
-    }
-
-    const sig = String(req.headers['x-razorpay-signature'] || '');
-    const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
-    const expected = crypto.createHmac('sha256', cfg.webhookSecret).update(rawBody).digest('hex');
-
-    if (!safeTimingEqualHex(expected, sig)) {
-      return res.status(400).json({ ok: false, error: 'Invalid webhook signature.' });
-    }
-
-    const event = String(req.body?.event || '');
-    const payEntity = req.body?.payload?.payment?.entity as
-      | { id?: string; order_id?: string; amount?: number; error_description?: string }
-      | undefined;
-
-    if (payEntity?.order_id) {
-      const order = campusState.paymentOrders.find((o) => o.gatewayOrderId === payEntity.order_id);
-      if (order) {
-        if (event === 'payment.captured' || event === 'order.paid') {
-          if (payEntity.amount === order.amountPaise && payEntity.id) {
-            finalizePaidOrder(order, payEntity.id);
-            broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
-          }
-        } else if (event === 'payment.failed' && order.status !== 'Paid') {
-          order.status = 'Failed';
-          order.failureReason = payEntity.error_description || 'Payment failed (webhook).';
-          persistState();
-          broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
-        }
-      }
-    }
-
-    // Razorpay Route transfer & settlement events
-    const transferEntity = req.body?.payload?.transfer?.entity as
-      | { id?: string; source?: string; recipient?: string; notes?: { localOrderId?: string } }
-      | undefined;
-    if (transferEntity && (event === 'transfer.processed' || event === 'settlement.processed')) {
-      const targetOrder = campusState.paymentOrders.find(
-        (o) =>
-          (transferEntity.notes?.localOrderId && o.id === transferEntity.notes.localOrderId) ||
-          (transferEntity.source && o.gatewayPaymentId === transferEntity.source) ||
-          (transferEntity.id && o.razorpayTransferId === transferEntity.id)
-      );
-      if (targetOrder) {
-        targetOrder.settlementStatus = 'Settled to Seller';
-        if (transferEntity.id) targetOrder.razorpayTransferId = transferEntity.id;
-        campusState.transactions = campusState.transactions.map((tx) =>
-          tx.id === targetOrder.transactionId || tx.paymentOrderId === targetOrder.id
-            ? {
-                ...tx,
-                settlementStatus: 'Settled to Seller',
-                razorpayTransferId: targetOrder.razorpayTransferId,
-              }
-            : tx
-        );
-        pushNotification(
-          `Direct seller payout settled for "${targetOrder.resourceName}" (₹${targetOrder.amountInr}${
-            transferEntity.id ? `, ${transferEntity.id}` : ''
-          }).`,
-          targetOrder.sellerEmail
-        );
-        persistState();
-        broadcastUpdate('orders', [targetOrder.buyerEmail, targetOrder.sellerEmail || '']);
-      }
-    }
-
-    // Razorpay Route Linked Account KYC status events
-    const accountEntity = req.body?.payload?.account?.entity as
-      | { id?: string; status?: string }
-      | undefined;
-    if (
-      accountEntity?.id &&
-      (event === 'account.activated' || event === 'account.under_review' || event === 'account.needs_clarification')
-    ) {
-      const nextStatus = mapRazorpayAccountStatus(accountEntity.status || event.replace('account.', ''));
-      let matchedEmail: string | undefined;
-      campusState.registeredAccounts = campusState.registeredAccounts.map((acc) => {
-        const existingPayout = acc.payoutAccount;
-        if (!existingPayout || existingPayout.razorpayAccountId !== accountEntity.id) return acc;
-        matchedEmail = acc.email;
-        return {
-          ...acc,
-          payoutAccount: {
-            ...existingPayout,
-            status: nextStatus,
-            routeVerified: nextStatus === 'activated',
-            lastCheckedAt: nowStamp(),
-            statusNote:
-              nextStatus === 'activated'
-                ? `Verified via Razorpay Route (${accountEntity.id}). Direct seller transfers active.`
-                : `Razorpay Route status updated: ${nextStatus}.`,
-          },
-        };
-      });
-      if (matchedEmail) {
-        pushNotification(
-          `Your Seller Payout account (${accountEntity.id}) status is now: ${nextStatus}.`,
-          matchedEmail
-        );
-        persistState();
-        broadcastUpdate('resources');
-      }
-    }
-
-    return res.json({ ok: true });
   });
 
   // --- Non-Paid Campus Transactions (Donate, Borrow, Exchange) & Return Lifecycle ---
@@ -4179,7 +3600,11 @@ async function startServer() {
   }
 
   const cli = parseCliArgs(process.argv.slice(2));
-  const port = cli.port || Number(process.env.PORT) || 3000;
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT) || 3000;
+  const resolvedEnvPort = envPort && envPort !== nginxPort ? envPort : defaultAppPort;
+  const port = cli.port || resolvedEnvPort;
   const host = cli.host || '0.0.0.0';
 
   server.on('error', (err: NodeJS.ErrnoException) => {

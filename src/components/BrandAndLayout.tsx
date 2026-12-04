@@ -19,7 +19,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
-  CreditCard,
+  QrCode,
   Phone,
   ArrowRight,
   Crown,
@@ -529,6 +529,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
 
   const [mode, setMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [errorMsg, setErrorMsg] = useState('');
+  const [notRegisteredHint, setNotRegisteredHint] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
   // Forgot-password state
@@ -556,6 +557,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
   const switchMode = (nextMode: 'login' | 'register' | 'forgot') => {
     setMode(nextMode);
     setErrorMsg('');
+    setNotRegisteredHint(false);
     setResetCodeIssued(null);
     setEnteredCode('');
     setNewPassword('');
@@ -568,6 +570,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
     e.preventDefault();
     if (submitting) return;
     setErrorMsg('');
+    setNotRegisteredHint(false);
 
     if (!isPsgCollegeEmail(form.email)) {
       setErrorMsg(
@@ -582,6 +585,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
       setSubmitting(false);
       if (!res.ok && res.error) {
         setErrorMsg(res.error);
+        setNotRegisteredHint(Boolean(res.notRegistered));
       }
       return;
     }
@@ -925,8 +929,15 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
                   placeholder="Confirm password"
                   value={form.confirmPassword}
                   onChange={(e) => setForm({ ...form, confirmPassword: e.target.value })}
-                  className="w-full px-3.5 py-2 rounded-xl bg-[#0A081C] border border-purple-400/25 text-white text-xs"
+                  className={`w-full px-3.5 py-2 rounded-xl bg-[#0A081C] border text-white text-xs ${
+                    form.confirmPassword.length > 0 && form.password !== form.confirmPassword
+                      ? 'border-rose-500'
+                      : 'border-purple-400/25'
+                  }`}
                 />
+                {form.confirmPassword.length > 0 && form.password !== form.confirmPassword && (
+                  <p className="text-[10px] text-rose-300 mt-1">Passwords do not match.</p>
+                )}
               </div>
             </div>
           </>
@@ -986,8 +997,17 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
         )}
 
         {errorMsg && (
-          <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-400/35 text-xs text-rose-200">
-            {errorMsg}
+          <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-400/35 text-xs text-rose-200 space-y-2">
+            <p>{errorMsg}</p>
+            {notRegisteredHint && mode === 'login' && isPsgCollegeEmail(form.email) && (
+              <button
+                type="button"
+                onClick={() => switchMode('register')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-500/20 border border-teal-400/40 text-teal-200 font-bold hover:bg-teal-500/30 transition"
+              >
+                Create Account with {form.email.trim()} <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
           </div>
         )}
 
@@ -1064,9 +1084,9 @@ export function PsgLoginGate() {
             <div className="grid sm:grid-cols-2 gap-3 text-xs">
               {[
                 {
-                  icon: CreditCard,
-                  title: 'All Online Payments',
-                  desc: 'Pay seamlessly via GPay, PhonePe, Paytm, BHIM UPI, Cards & Net Banking.',
+                  icon: QrCode,
+                  title: 'Direct UPI QR Payments',
+                  desc: 'Pay sellers directly via their UPI QR Code using GPay, PhonePe, Paytm, or BHIM UPI.',
                 },
                 {
                   icon: Phone,
@@ -1194,7 +1214,7 @@ export function Footer() {
             negotiable prices, rent for a period, donate free, borrow, and exchange across all ten departments.
           </p>
           <p className="text-xs text-teal-300 mt-4 font-medium">
-            {COLLEGE_INFO.shortName} Exclusive ({COLLEGE_INFO.allowedEmailDomain}) · GPay / PhonePe / Paytm / UPI &amp; Cards
+            {COLLEGE_INFO.shortName} Exclusive ({COLLEGE_INFO.allowedEmailDomain}) · Direct UPI QR &amp; Campus Handover
           </p>
         </div>
 
