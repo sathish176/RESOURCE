@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
-import { Search, LayoutGrid, List, Sparkles, Loader2, AlertCircle } from 'lucide-react';
+import { Search, LayoutGrid, List, Sparkles, Loader2, AlertCircle, Layers } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { DEPARTMENTS } from '../data/mockData';
 import ResourceCard from '../components/ResourceCard';
@@ -394,12 +394,18 @@ export default function MarketplacePage({
           {filtered.map((item) => (
             <div key={item.id} className="glass-card rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
               <div className="flex items-center gap-4">
-                <img
-                  src={item.images[0]}
-                  alt={item.name}
-                  referrerPolicy="no-referrer"
-                  className="w-20 h-20 rounded-xl object-cover shrink-0"
-                />
+                {item.images[0] ? (
+                  <img
+                    src={item.images[0]}
+                    alt={item.name}
+                    referrerPolicy="no-referrer"
+                    className="w-20 h-20 rounded-xl object-cover shrink-0"
+                  />
+                ) : (
+                  <div className="w-20 h-20 rounded-xl bg-gradient-to-br from-[#142B45] via-[#1C1644] to-[#0B091D] flex items-center justify-center shrink-0">
+                    <Layers className="w-6 h-6 text-teal-400" />
+                  </div>
+                )}
                 <div>
                   <p className="text-xs text-purple-300 font-semibold">
                     {item.department} · {item.category} · {item.condition}

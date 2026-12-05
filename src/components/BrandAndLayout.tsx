@@ -19,7 +19,8 @@ import {
   Eye,
   EyeOff,
   KeyRound,
-  QrCode,
+  Wallet,
+  Megaphone,
   Phone,
   ArrowRight,
   Crown,
@@ -533,7 +534,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
   const [showPassword, setShowPassword] = useState(false);
 
   // Forgot-password state
-  const [resetCodeIssued, setResetCodeIssued] = useState<string | null>(null);
+  const [resetRequested, setResetRequested] = useState(false);
   const [enteredCode, setEnteredCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
@@ -558,7 +559,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
     setMode(nextMode);
     setErrorMsg('');
     setNotRegisteredHint(false);
-    setResetCodeIssued(null);
+    setResetRequested(false);
     setEnteredCode('');
     setNewPassword('');
     setConfirmNewPassword('');
@@ -623,20 +624,20 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
     }
 
     // mode === 'forgot'
-    if (!resetCodeIssued) {
+    if (!resetRequested) {
       setSubmitting(true);
       const res = await requestPasswordReset(form.email);
       setSubmitting(false);
       if (!res.ok) {
-        setErrorMsg(res.error || 'Unable to generate reset code.');
+        setErrorMsg(res.error || 'Unable to submit reset request.');
         return;
       }
-      setResetCodeIssued(res.code || null);
+      setResetRequested(true);
       return;
     }
 
-    if (enteredCode.trim() !== resetCodeIssued) {
-      setErrorMsg('Invalid 6-digit verification code. Please enter the code shown above.');
+    if (!/^\d{6}$/.test(enteredCode.trim())) {
+      setErrorMsg('Please enter the 6-digit verification code provided by the Main Creator.');
       return;
     }
     if (newPassword.length < 6) {
@@ -946,22 +947,21 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
         {/* FORGOT PASSWORD MODE */}
         {mode === 'forgot' && (
           <div className="space-y-3">
-            {!resetCodeIssued ? (
+            {!resetRequested ? (
               <p className="text-xs text-slate-300 bg-white/5 p-3 rounded-xl border border-white/10">
-                Enter your registered <code className="text-teal-300">@psgitech.ac.in</code> email ID above and request
+                Enter your registered <code className="text-teal-300">@psgitech.ac.in</code> email ID above to request
                 a 6-digit password reset verification code.
               </p>
             ) : (
               <>
                 <div className="p-3 rounded-xl bg-teal-500/15 border border-teal-400/35 text-xs text-teal-100 space-y-1">
                   <p className="font-bold flex items-center gap-1.5">
-                    <KeyRound className="w-3.5 h-3.5" /> Verification Code Issued
+                    <KeyRound className="w-3.5 h-3.5" /> Reset Request Submitted
                   </p>
                   <p>
-                    Your 6-digit reset code for <strong>{form.email}</strong>:{' '}
-                    <span className="px-2 py-0.5 rounded bg-black/40 text-amber-300 font-mono-num font-black tracking-widest">
-                      {resetCodeIssued}
-                    </span>
+                    Contact Main Creator <strong className="text-white">{MAIN_CREATOR.name}</strong> (
+                    <code className="text-amber-300">{MAIN_CREATOR.email}</code>) to verify your identity and receive your
+                    6-digit reset code for <strong>{form.email}</strong>.
                   </p>
                 </div>
                 <input
@@ -1028,9 +1028,9 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
                 ? 'Signing In...'
                 : mode === 'register'
                 ? 'Creating Account...'
-                : resetCodeIssued
+                : resetRequested
                 ? 'Updating Password...'
-                : 'Sending Code...'}
+                : 'Submitting Request...'}
             </>
           ) : mode === 'login' ? (
             <>
@@ -1038,10 +1038,10 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
             </>
           ) : mode === 'register' ? (
             'Create Account & Set Password'
-          ) : resetCodeIssued ? (
+          ) : resetRequested ? (
             'Verify Code & Update Password'
           ) : (
-            'Get Password Reset Code'
+            'Request Password Reset Code'
           )}
         </button>
       </form>
@@ -1057,10 +1057,17 @@ export function PsgLoginGate() {
       <div className="absolute top-1/3 -right-32 w-[460px] h-[460px] rounded-full bg-teal-500/15 blur-[130px] pointer-events-none" />
 
       <div className="max-w-6xl mx-auto w-full px-4 sm:px-6 lg:px-8 pt-10 pb-12 relative z-10 flex-1 flex flex-col justify-center">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-10">
+        <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
           <BrandLogo size="lg" />
           <span className="px-3.5 py-1.5 rounded-full bg-teal-500/15 border border-teal-400/35 text-xs font-bold text-teal-200 flex items-center gap-1.5">
             <Lock className="w-3.5 h-3.5" /> Exclusive to {COLLEGE_INFO.name} ({COLLEGE_INFO.allowedEmailDomain})
+          </span>
+        </div>
+
+        <div className="mb-8 px-4 py-3 rounded-2xl bg-gradient-to-r from-amber-500/15 via-purple-600/20 to-teal-500/15 border border-amber-400/40 flex flex-wrap items-center gap-2.5 text-xs text-amber-100">
+          <Megaphone className="w-4 h-4 text-amber-300 shrink-0" />
+          <span>
+            <strong className="text-amber-200">Announcement: Online Payment is Coming Soon!</strong> Right now, all campus buys, rentals, and deals settle directly via Cash on Campus Handover &amp; Mutual Deals.
           </span>
         </div>
 
@@ -1084,9 +1091,9 @@ export function PsgLoginGate() {
             <div className="grid sm:grid-cols-2 gap-3 text-xs">
               {[
                 {
-                  icon: QrCode,
-                  title: 'Direct UPI QR Payments',
-                  desc: 'Pay sellers directly via their UPI QR Code using GPay, PhonePe, Paytm, or BHIM UPI.',
+                  icon: Wallet,
+                  title: 'Campus Handover (Online Pay Coming Soon)',
+                  desc: 'Online payment is coming soon! Currently reserve items and settle directly via Cash on Campus Handover.',
                 },
                 {
                   icon: Phone,
@@ -1214,7 +1221,7 @@ export function Footer() {
             negotiable prices, rent for a period, donate free, borrow, and exchange across all ten departments.
           </p>
           <p className="text-xs text-teal-300 mt-4 font-medium">
-            {COLLEGE_INFO.shortName} Exclusive ({COLLEGE_INFO.allowedEmailDomain}) · Direct UPI QR &amp; Campus Handover
+            {COLLEGE_INFO.shortName} Exclusive ({COLLEGE_INFO.allowedEmailDomain}) · Campus Handover &amp; Mutual Deals · Online Payment Coming Soon
           </p>
         </div>
 

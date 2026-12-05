@@ -19,7 +19,7 @@ import {
   Loader2,
   ScanEye,
   Box,
-  QrCode,
+  Megaphone,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { DEPARTMENTS, ASSETS, calculateRecommendedPrice, formatWhatsAppLink } from '../data/mockData';
@@ -84,8 +84,6 @@ export function UploadResourcePage() {
   const [submitting, setSubmitting] = useState(false);
   const [uploadedPhotos, setUploadedPhotos] = useState<string[]>([]);
   const [uploadedVideos, setUploadedVideos] = useState<string[]>([]);
-  const [sellerPaymentQr, setSellerPaymentQr] = useState<string>('');
-  const [sellerUpiId, setSellerUpiId] = useState<string>(user?.payoutAccount?.upiVpa || '');
   const [recognizingImage, setRecognizingImage] = useState(false);
   const [aiRecognition, setAiRecognition] = useState<AiImageRecognitionResult | null>(null);
   const [aiRecognitionError, setAiRecognitionError] = useState('');
@@ -260,8 +258,6 @@ export function UploadResourcePage() {
       availabilityWindow: form.availabilityWindow,
       deposit: form.deposit,
       exchangeFor: form.exchangeFor,
-      sellerPaymentQr: sellerPaymentQr || undefined,
-      sellerUpiId: sellerUpiId.trim() || undefined,
     });
     setSubmitting(false);
 
@@ -269,8 +265,6 @@ export function UploadResourcePage() {
       setEditingId(undefined);
       setUploadedPhotos([]);
       setUploadedVideos([]);
-      setSellerPaymentQr('');
-      setSellerUpiId(user?.payoutAccount?.upiVpa || '');
       setForm((f) => ({ ...f, name: '', description: '', imageUrl: '', secondImageUrl: '', videoUrl: '' }));
     }
   };
@@ -279,8 +273,6 @@ export function UploadResourcePage() {
     setEditingId(r.id);
     setUploadedPhotos(r.images || []);
     setUploadedVideos(r.videos || []);
-    setSellerPaymentQr(r.sellerPaymentQr || '');
-    setSellerUpiId(r.sellerUpiId || user?.payoutAccount?.upiVpa || '');
     setForm({
       name: r.name,
       description: r.description,
@@ -766,69 +758,13 @@ export function UploadResourcePage() {
             </div>
 
             {(form.action === 'Sell' || form.action === 'Rent') && (
-              <div className="p-3.5 rounded-2xl bg-teal-500/10 border border-teal-400/35 space-y-2.5 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-bold text-teal-200 flex items-center gap-1.5">
-                    <QrCode className="w-4 h-4 text-teal-300" /> Seller UPI ID &amp; Payment QR Code
-                  </span>
-                  <Link to="/dashboard" className="text-[11px] text-purple-200 underline">
-                    Manage in Dashboard →
-                  </Link>
-                </div>
-                <p className="text-[11px] text-slate-300">
-                  Enter your verified UPI ID (for an exact-amount QR code) and/or upload your GPay/PhonePe/Paytm QR screenshot.
-                </p>
-                <input
-                  value={sellerUpiId}
-                  onChange={(e) => setSellerUpiId(e.target.value)}
-                  placeholder="Your Verified UPI ID (e.g. yourname@okicici)"
-                  className="w-full px-3 py-2 rounded-xl bg-[#0A081C] border border-teal-400/35 text-white font-mono-num"
-                />
-                <div className="flex flex-wrap items-center gap-3">
-                  {(sellerPaymentQr || user?.payoutAccount?.paymentQrImage) && (
-                    <div className="relative w-16 h-16 rounded-xl bg-white p-1 border border-teal-400/50 shrink-0">
-                      <img
-                        src={sellerPaymentQr || user?.payoutAccount?.paymentQrImage}
-                        alt="Seller Payment QR"
-                        className="w-full h-full object-contain"
-                      />
-                      {sellerPaymentQr && (
-                        <button
-                          type="button"
-                          onClick={() => setSellerPaymentQr('')}
-                          className="absolute -top-1.5 -right-1.5 p-0.5 rounded-full bg-rose-600 text-white"
-                          aria-label="Remove listing QR"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  <label className="cursor-pointer px-3.5 py-2.5 rounded-xl bg-[#0A081C] hover:bg-teal-500/20 border border-dashed border-teal-400/45 text-teal-100 font-bold inline-flex items-center gap-1.5 transition">
-                    <QrCode className="w-4 h-4 text-teal-300" />
-                    {sellerPaymentQr
-                      ? 'Replace Listing QR Code'
-                      : user?.payoutAccount?.paymentQrImage
-                      ? 'Profile QR Active · Upload Custom QR'
-                      : 'Upload Payment QR Screenshot (Optional)'}
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={async (e) => {
-                        const file = e.target.files?.[0];
-                        if (!file) return;
-                        try {
-                          const dataUrl = await compressImageToDataUrl(file);
-                          setSellerPaymentQr(dataUrl);
-                          showToast('Payment QR Code attached to this listing!');
-                        } catch {
-                          showToast('Could not read QR image.', 'error');
-                        }
-                        e.target.value = '';
-                      }}
-                      className="hidden"
-                    />
-                  </label>
+              <div className="p-3.5 rounded-2xl bg-amber-500/15 border border-amber-400/35 flex items-start gap-2.5 text-xs text-amber-100">
+                <Megaphone className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-amber-200">Online Payment is Coming Soon!</p>
+                  <p className="text-[11px] text-amber-100/85 mt-0.5 leading-relaxed">
+                    Buyers currently reserve and settle Sell &amp; Rent orders directly via Cash on Campus Handover or Mutual Deal using your Phone &amp; WhatsApp above.
+                  </p>
                 </div>
               </div>
             )}
@@ -1276,7 +1212,7 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
             const current = tx.borrowStatus || 'Requested';
             const res = resources.find((r) => r.id === tx.resourceId);
             const draftFine = fineInputs[tx.id] || { amount: res?.damageFineAmount || 300, note: '' };
-            const selectedPay = payMethodMap[tx.id] || 'Google Pay (GPay)';
+            const selectedPay = payMethodMap[tx.id] || 'Mutual Deal (Settle with Owner)';
             const isOwner = Boolean(
               user &&
                 (tx.sellerId === user.id ||
@@ -1522,16 +1458,11 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
                               }
                               className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white text-xs"
                             >
-                              {([
-                                'Google Pay (GPay)',
-                                'PhonePe',
-                                'Paytm',
-                                'BHIM / Other UPI',
-                                'Cash on Campus Handover',
-                                'Mutual Deal (Settle with Owner)',
-                              ] as PaymentMethod[]).map((m) => (
-                                <option key={m}>{m}</option>
-                              ))}
+                              {(['Mutual Deal (Settle with Owner)', 'Cash on Campus Handover'] as PaymentMethod[]).map(
+                                (m) => (
+                                  <option key={m}>{m}</option>
+                                )
+                              )}
                             </select>
                             <button
                               type="button"

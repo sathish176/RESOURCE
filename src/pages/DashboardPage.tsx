@@ -19,10 +19,7 @@ import {
   Trash2,
   Scale,
   X,
-  QrCode,
-  Upload,
-  CheckCircle2,
-  XCircle,
+  Megaphone,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { DEPARTMENTS, formatWhatsAppLink, getCreatorByEmail } from '../data/mockData';
@@ -50,8 +47,6 @@ export default function DashboardPage({
     updateTransactionStatus,
     chargeDamageFine,
     updateAccountDetails,
-    saveSellerPaymentQr,
-    confirmQrPayment,
     notifications,
     crossDepartmentMatches,
     recommendedForMyDept,
@@ -62,10 +57,6 @@ export default function DashboardPage({
 
   const [params] = useSearchParams();
   const [editingProfile, setEditingProfile] = useState(params.get('edit') === '1');
-  const [qrSaving, setQrSaving] = useState(false);
-  const [qrPreview, setQrPreview] = useState(user?.payoutAccount?.paymentQrImage || '');
-  const [qrUpiInput, setQrUpiInput] = useState(user?.payoutAccount?.upiVpa || '');
-  const [confirmingOrderId, setConfirmingOrderId] = useState<string | null>(null);
   const [counterPriceMap, setCounterPriceMap] = useState<Record<string, number>>({});
   const [damageFineInputs, setDamageFineInputs] = useState<Record<string, { amount: number; note: string }>>({});
   const [finePaymentMap, setFinePaymentMap] = useState<Record<string, PaymentMethod>>({});
@@ -85,13 +76,6 @@ export default function DashboardPage({
   });
 
   useEffect(() => {
-    if (user?.payoutAccount) {
-      setQrPreview(user.payoutAccount.paymentQrImage || '');
-      setQrUpiInput(user.payoutAccount.upiVpa || '');
-    }
-  }, [user?.payoutAccount?.paymentQrImage, user?.payoutAccount?.upiVpa]);
-
-  useEffect(() => {
     if (params.get('edit') === '1' && user) {
       setProfileForm({
         name: user.name,
@@ -105,33 +89,6 @@ export default function DashboardPage({
       setEditingProfile(true);
     }
   }, [params, user]);
-
-  const handleQrFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const maxSide = 720;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          setQrPreview(String(reader.result));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        setQrPreview(canvas.toDataURL('image/png'));
-      };
-      img.onerror = () => setQrPreview(String(reader.result));
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
-  };
 
   if (!user) {
     return (
@@ -333,104 +290,26 @@ export default function DashboardPage({
         </form>
       )}
 
-      {/* Seller UPI ID & Payment QR Code */}
-      <section className="glass-card rounded-3xl p-6 border border-teal-400/25 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-4">
+      {/* Announcement: Online Payment Coming Soon */}
+      <section className="glass-card rounded-3xl p-5 sm:p-6 border border-amber-400/35 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="p-2.5 rounded-2xl bg-amber-500/20 text-amber-300 shrink-0">
+            <Megaphone className="w-5 h-5" />
+          </div>
           <div className="space-y-1">
-            <h2 className="text-lg font-extrabold text-white flex items-center gap-2">
-              <QrCode className="w-5 h-5 text-teal-300" /> Seller UPI ID &amp; Payment QR Code
+            <h2 className="text-base sm:text-lg font-extrabold text-white">
+              Online Payment is Coming Soon!
             </h2>
-            <p className="text-xs text-slate-400">
-              Add your verified UPI ID (and optional QR screenshot) so buyers get an exact-amount UPI QR code to pay you directly.
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Online payments are currently disabled across RE:SOURCE. Buyers and sellers settle every order directly via{' '}
+              <strong className="text-teal-300">Cash on Campus Handover</strong> or{' '}
+              <strong className="text-teal-300">Mutual Deal (Settle with Owner)</strong> using your verified Phone &amp; WhatsApp.
             </p>
           </div>
-          <span
-            className={`px-3 py-1 rounded-full text-xs font-bold border ${
-              user.payoutAccount?.paymentQrImage || user.payoutAccount?.upiVpa
-                ? 'bg-teal-500/20 border-teal-400/40 text-teal-200'
-                : 'bg-white/10 border-white/15 text-slate-300'
-            }`}
-          >
-            {user.payoutAccount?.upiVpa && user.payoutAccount?.paymentQrImage
-              ? 'UPI ID & QR Active'
-              : user.payoutAccount?.upiVpa
-              ? `UPI Active (${user.payoutAccount.upiVpa})`
-              : user.payoutAccount?.paymentQrImage
-              ? 'QR Screenshot Active'
-              : 'Not Configured Yet'}
-          </span>
         </div>
-
-        {/* Direct Seller UPI & QR Upload Box */}
-        <div className="p-4 rounded-2xl bg-[#0A081C] border border-teal-400/25 flex flex-col sm:flex-row items-start sm:items-center gap-4 text-xs">
-          <div className="w-32 h-32 rounded-2xl bg-white p-2 flex items-center justify-center shrink-0 border border-teal-400/40 overflow-hidden">
-            {qrPreview ? (
-              <img src={qrPreview} alt="Your Payment QR Code" className="w-full h-full object-contain" />
-            ) : (
-              <div className="text-center text-slate-500 space-y-1">
-                <QrCode className="w-8 h-8 mx-auto text-slate-400" />
-                <p className="text-[10px] font-semibold">
-                  {user.payoutAccount?.upiVpa ? 'Dynamic QR Ready' : 'No QR Image'}
-                </p>
-              </div>
-            )}
-          </div>
-
-          <div className="flex-1 space-y-2.5 w-full">
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="cursor-pointer px-4 py-2 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-teal-100 font-bold inline-flex items-center gap-1.5">
-                <Upload className="w-3.5 h-3.5" />
-                {qrPreview ? 'Change QR Image' : 'Upload Payment QR Screenshot (Optional)'}
-                <input type="file" accept="image/*" onChange={handleQrFileSelect} className="hidden" />
-              </label>
-              {user.payoutAccount?.paymentQrImage && (
-                <button
-                  type="button"
-                  disabled={qrSaving}
-                  onClick={async () => {
-                    setQrSaving(true);
-                    const res = await saveSellerPaymentQr({ clearQr: true, upiVpa: qrUpiInput.trim() });
-                    setQrSaving(false);
-                    if (res.ok) setQrPreview('');
-                  }}
-                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 font-semibold"
-                >
-                  Remove QR
-                </button>
-              )}
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                value={qrUpiInput}
-                onChange={(e) => setQrUpiInput(e.target.value)}
-                placeholder="Your Verified UPI ID (e.g. yourname@okicici)"
-                className="flex-1 px-3 py-2 rounded-xl bg-white/5 border border-white/15 text-white font-mono-num"
-              />
-              <button
-                type="button"
-                disabled={qrSaving || (!qrPreview && !qrUpiInput.trim())}
-                onClick={async () => {
-                  setQrSaving(true);
-                  await saveSellerPaymentQr({
-                    paymentQrImage: qrPreview || undefined,
-                    upiVpa: qrUpiInput.trim() || undefined,
-                    legalName: user.name,
-                  });
-                  setQrSaving(false);
-                }}
-                className="px-5 py-2 rounded-xl gradient-btn text-white font-bold disabled:opacity-50"
-              >
-                {qrSaving ? 'Saving...' : 'Save UPI & QR'}
-              </button>
-            </div>
-            {user.payoutAccount?.qrUpdatedAt && (
-              <p className="text-[11px] text-teal-300 font-mono-num">
-                Active since {user.payoutAccount.qrUpdatedAt} · Shown automatically with exact order amount at buyer checkout
-              </p>
-            )}
-          </div>
-        </div>
+        <span className="px-3 py-1 rounded-full text-xs font-bold border bg-amber-500/20 border-amber-400/40 text-amber-200 shrink-0">
+          Coming Soon
+        </span>
       </section>
 
       {/* Buying & Selling History for Every User */}
@@ -585,22 +464,17 @@ export default function DashboardPage({
                         </p>
                         <div className="flex flex-wrap gap-2">
                           <select
-                            value={finePaymentMap[tx.id] || 'Google Pay (GPay)'}
+                            value={finePaymentMap[tx.id] || 'Mutual Deal (Settle with Owner)'}
                             onChange={(e) =>
                               setFinePaymentMap({ ...finePaymentMap, [tx.id]: e.target.value as PaymentMethod })
                             }
                             className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white text-xs"
                           >
-                            {([
-                              'Google Pay (GPay)',
-                              'PhonePe',
-                              'Paytm',
-                              'BHIM / Other UPI',
-                              'Cash on Campus Handover',
-                              'Mutual Deal (Settle with Owner)',
-                            ] as PaymentMethod[]).map((m) => (
-                              <option key={m}>{m}</option>
-                            ))}
+                            {(['Mutual Deal (Settle with Owner)', 'Cash on Campus Handover'] as PaymentMethod[]).map(
+                              (m) => (
+                                <option key={m}>{m}</option>
+                              )
+                            )}
                           </select>
                           <button
                             type="button"
@@ -612,16 +486,14 @@ export default function DashboardPage({
                                 sellerName: tx.sellerName || tx.counterpartName,
                                 sellerEmail: tx.sellerEmail,
                                 sellerDepartment: tx.fromDept,
-                                sellerPaymentQr: matchedItem?.sellerPaymentQr,
-                                sellerUpiId: matchedItem?.sellerUpiId,
                                 amountInr: tx.damageFineAmount || 0,
-                                paymentMethod: finePaymentMap[tx.id] || 'Google Pay (GPay)',
+                                paymentMethod: finePaymentMap[tx.id] || 'Mutual Deal (Settle with Owner)',
                                 fineTxId: tx.id,
                               })
                             }
                             className="px-3.5 py-1.5 rounded-lg gradient-btn text-white font-bold"
                           >
-                            Pay Fine ₹{tx.damageFineAmount} to Owner
+                            Confirm Fine ₹{tx.damageFineAmount} Settlement
                           </button>
                         </div>
                       </div>
@@ -679,68 +551,6 @@ export default function DashboardPage({
                               {tx.amount > 0 ? `₹${tx.amount}` : 'FREE'}
                             </span>
                           </div>
-
-                          {/* Seller QR Receipt Verification Box */}
-                          {tx.paymentStatus === 'Verification Pending' && tx.paymentOrderId && (
-                            <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-400/40 space-y-2">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <p className="font-bold text-amber-200 flex items-center gap-1.5">
-                                  <QrCode className="w-4 h-4 shrink-0" />
-                                  Verification Pending · Check Your UPI App for ₹{tx.amount}
-                                </p>
-                                {tx.paymentReference && (
-                                  <span className="font-mono-num px-2 py-0.5 rounded bg-black/40 text-teal-200">
-                                    UTR: {tx.paymentReference}
-                                  </span>
-                                )}
-                              </div>
-                              {tx.paymentProofImage && (
-                                <a
-                                  href={tx.paymentProofImage}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="inline-flex items-center gap-2 text-[11px] text-teal-200 underline"
-                                >
-                                  <img
-                                    src={tx.paymentProofImage}
-                                    alt="Buyer UPI Screenshot"
-                                    className="w-12 h-12 rounded-lg object-cover border border-teal-400/40"
-                                  />
-                                  View Payment Screenshot
-                                </a>
-                              )}
-                              <div className="flex flex-wrap gap-2">
-                                <button
-                                  type="button"
-                                  disabled={confirmingOrderId === tx.paymentOrderId}
-                                  onClick={async () => {
-                                    setConfirmingOrderId(tx.paymentOrderId || null);
-                                    await confirmQrPayment({ orderId: tx.paymentOrderId!, confirmed: true });
-                                    setConfirmingOrderId(null);
-                                  }}
-                                  className="px-3.5 py-1.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 font-extrabold inline-flex items-center gap-1 disabled:opacity-50"
-                                >
-                                  <CheckCircle2 className="w-3.5 h-3.5" /> Verify &amp; Mark Paid
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={confirmingOrderId === tx.paymentOrderId}
-                                  onClick={async () => {
-                                    setConfirmingOrderId(tx.paymentOrderId || null);
-                                    await confirmQrPayment({
-                                      orderId: tx.paymentOrderId!,
-                                      confirmed: false,
-                                      note: 'Payment not received on seller UPI app.',
-                                    });
-                                    setConfirmingOrderId(null);
-                                  }}
-                                  className="px-3 py-1.5 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-rose-200 font-bold inline-flex items-center gap-1 disabled:opacity-50"
-                                >
-                                  <XCircle className="w-3.5 h-3.5" /> Mark Failed
-                                </button>
-                              </div>
-                            </div>
-                          )}
 
                           <div className="flex flex-wrap gap-2 pt-1">
                             {tx.buyerPhone && (
@@ -1100,12 +910,12 @@ export default function DashboardPage({
                           resourceId: n.resourceId,
                           resourceName: n.resourceName,
                           sellerName: n.sellerName,
+                          sellerEmail: n.sellerEmail,
                           sellerDepartment: n.sellerDept,
-                          sellerPaymentQr: matchedRes?.sellerPaymentQr,
-                          sellerUpiId: matchedRes?.sellerUpiId,
                           listedPriceInr: n.listedPrice,
                           amountInr: n.agreedPrice!,
-                          paymentMethod: 'Google Pay (GPay)',
+                          paymentMethod:
+                            matchedRes?.action === 'Rent' ? 'Mutual Deal (Settle with Owner)' : 'Cash on Campus Handover',
                           negotiationId: n.id,
                           buyerPhone: user.phone || n.buyerPhone || '',
                           buyerWhatsapp: user.whatsapp || n.buyerWhatsapp || user.phone || '',

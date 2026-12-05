@@ -33,7 +33,6 @@ import type {
   BorrowLifecycleStatus,
   AiReturnCheckResult,
   PaymentCheckoutRequest,
-  SellerPayoutAccount,
 } from '../types';
 
 const PREFS_STORAGE_KEY = 'resource_psgitech_ui_prefs_v1';
@@ -65,8 +64,6 @@ interface AddResourceInput {
   availabilityWindow?: string;
   deposit?: number;
   exchangeFor?: string;
-  sellerPaymentQr?: string;
-  sellerUpiId?: string;
 }
 
 interface RegisterInput {
@@ -97,16 +94,8 @@ export interface CreatePaymentOrderPayload {
 export interface CreatePaymentOrderResult {
   ok: boolean;
   reused?: boolean;
-  missingSellerQr?: boolean;
   error?: string;
   order?: PaymentOrder;
-  sellerQr?: {
-    qrImage?: string;
-    upiVpa?: string;
-    upiUri?: string;
-    sellerName: string;
-    amountInr: number;
-  };
 }
 
 interface ScopedServerState {
@@ -195,21 +184,7 @@ interface AppContextValue {
   ) => Promise<void>;
   chargeDamageFine: (txId: string, fineAmount: number, damageNote: string) => Promise<boolean>;
   createPaymentOrder: (payload: CreatePaymentOrderPayload) => Promise<CreatePaymentOrderResult>;
-  submitQrPaymentProof: (payload: {
-    orderId: string;
-    upiTransactionRef: string;
-    paymentProofImage?: string;
-    paymentMethod?: PaymentMethod;
-  }) => Promise<{ ok: boolean; error?: string; order?: PaymentOrder }>;
-  confirmQrPayment: (payload: {
-    orderId: string;
-    confirmed: boolean;
-    note?: string;
-  }) => Promise<{ ok: boolean; error?: string; order?: PaymentOrder }>;
-  requestSellerQrUpload: (resourceId: string) => Promise<boolean>;
   cancelPaymentOrder: (orderId: string) => Promise<void>;
-  failPaymentOrder: (orderId: string, reason: string) => Promise<void>;
-  pollPaymentOrderStatus: (orderId: string) => Promise<{ ok: boolean; order?: PaymentOrder }>;
   quickCheckoutRequest: PaymentCheckoutRequest | null;
   openQuickCheckout: (
     item: ResourceItem,
@@ -225,12 +200,6 @@ interface AppContextValue {
     }
   ) => void;
   closeQuickCheckout: () => void;
-  saveSellerPaymentQr: (input: {
-    paymentQrImage?: string;
-    upiVpa?: string;
-    legalName?: string;
-    clearQr?: boolean;
-  }) => Promise<{ ok: boolean; error?: string; payoutAccount?: SellerPayoutAccount }>;
   submitNegotiation: (
     resource: ResourceItem,
     offeredPrice: number,
@@ -279,7 +248,7 @@ interface AppContextValue {
   totalRegisteredUsers: number;
   registerAccount: (form: RegisterInput) => Promise<{ ok: boolean; error?: string }>;
   loginWithPassword: (email: string, password: string) => Promise<{ ok: boolean; error?: string; notRegistered?: boolean }>;
-  requestPasswordReset: (email: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  requestPasswordReset: (email: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
   resetPasswordWithCode: (email: string, code: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
   logoutUser: () => Promise<void>;
 }
@@ -324,7 +293,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [quickCheckoutRequest, setQuickCheckoutRequest] = useState<PaymentCheckoutRequest | null>(null);
   const [announcement, setAnnouncement] = useState<string>(
-    'Exclusively for PSG Institute of Technology and Applied Research (@psgitech.ac.in) · GPay, PhonePe, Paytm & UPI Accepted · Direct Phone & WhatsApp Contact.'
+    'Exclusively for PSG Institute of Technology and Applied Research (@psgitech.ac.in) · Announcement: Online Payment is Coming Soon! · Cash on Campus Handover & Direct Phone/WhatsApp Contact.'
   );
 
   // Local non-sensitive UI preferences
@@ -957,10 +926,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  // --- Payment Orders & Gateway Verification ---
+  // --- Campus Handover & Mutual Deal Orders ---
   const createPaymentOrder = async (payload: CreatePaymentOrderPayload): Promise<CreatePaymentOrderResult> => {
     if (!requirePsgUser()) {
-      return { ok: false, error: 'Please sign in with @psgitech.ac.in to initiate payment.' };
+      return { ok: false, error: 'Please sign in with @psgitech.ac.in to continue.' };
     }
     const { res, data, networkError } = await fetchJsonWithRetry<CreatePaymentOrderResult & { state?: ScopedServerState }>(
       '/api/payments/create-order',
@@ -972,13 +941,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
     if (data?.state) applyServerState(data.state);
     if (!res || !data) {
-      return { ok: false, error: networkError || 'Could not reach payment server. Please retry.' };
+      return { ok: false, error: networkError || 'Could not reach server. Please retry.' };
     }
     if (!res.ok || !data.ok) {
       return {
         ok: false,
-        missingSellerQr: Boolean(data.missingSellerQr),
-        error: data.error || 'Unable to initiate payment order.',
+        error: data.error || 'Unable to confirm campus handover order.',
       };
     }
     if (data.order?.status === 'Campus Handover') {
@@ -987,118 +955,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return data;
   };
 
-  const submitQrPaymentProof = async (payload: {
-    orderId: string;
-    upiTransactionRef: string;
-    paymentProofImage?: string;
-    paymentMethod?: PaymentMethod;
-  }): Promise<{ ok: boolean; error?: string; order?: PaymentOrder }> => {
-    if (!requirePsgUser()) {
-      return { ok: false, error: 'Please sign in first.' };
-    }
-    const { res, data, networkError } = await fetchJsonWithRetry<{
-      ok?: boolean;
-      error?: string;
-      order?: PaymentOrder;
-      state?: ScopedServerState;
-    }>('/api/payments/qr-submit', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    if (data?.state) applyServerState(data.state);
-    if (!res || !data) {
-      return { ok: false, error: networkError || 'Network error submitting QR payment proof.' };
-    }
-    if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || 'Could not submit QR payment proof.' };
-    }
-    showToast('Payment proof sent to seller for confirmation!');
-    return { ok: true, order: data.order };
-  };
-
-  const confirmQrPayment = async (payload: {
-    orderId: string;
-    confirmed: boolean;
-    note?: string;
-  }): Promise<{ ok: boolean; error?: string; order?: PaymentOrder }> => {
-    if (!requirePsgUser()) {
-      return { ok: false, error: 'Please sign in first.' };
-    }
-    const { res, data, networkError } = await fetchJsonWithRetry<{
-      ok?: boolean;
-      error?: string;
-      order?: PaymentOrder;
-      state?: ScopedServerState;
-    }>('/api/payments/qr-confirm', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    if (data?.state) applyServerState(data.state);
-    if (!res || !data) {
-      const msg = networkError || 'Network error confirming QR payment.';
-      showToast(msg, 'error');
-      return { ok: false, error: msg };
-    }
-    if (!res.ok || !data.ok) {
-      const msg = data.error || 'Could not update QR payment status.';
-      showToast(msg, 'error');
-      return { ok: false, error: msg };
-    }
-    showToast(
-      payload.confirmed
-        ? 'Payment receipt confirmed! Order completed.'
-        : 'Marked payment not received and notified buyer.'
-    );
-    return { ok: true, order: data.order };
-  };
-
-  const requestSellerQrUpload = async (resourceId: string): Promise<boolean> => {
-    if (!requirePsgUser()) return false;
-    try {
-      const res = await apiFetch('/api/payments/request-seller-qr', {
-        method: 'POST',
-        body: JSON.stringify({ resourceId }),
-      });
-      if (res.ok) {
-        showToast('Notified the seller to upload their Payment QR Code!');
-        return true;
-      }
-      return false;
-    } catch {
-      showToast('Could not send notification right now.', 'error');
-      return false;
-    }
-  };
-
   const cancelPaymentOrder = async (orderId: string) => {
     try {
       await apiFetch(`/api/payments/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' });
       await refreshState();
     } catch {
       // Ignore
-    }
-  };
-
-  const failPaymentOrder = async (orderId: string, reason: string) => {
-    try {
-      await apiFetch(`/api/payments/orders/${encodeURIComponent(orderId)}/fail`, {
-        method: 'POST',
-        body: JSON.stringify({ reason }),
-      });
-      await refreshState();
-    } catch {
-      // Ignore
-    }
-  };
-
-  const pollPaymentOrderStatus = async (orderId: string) => {
-    try {
-      const res = await apiFetch(`/api/payments/orders/${encodeURIComponent(orderId)}/status`);
-      const data = await res.json();
-      if (data?.state) applyServerState(data.state);
-      return { ok: Boolean(res.ok && data?.ok), order: data?.order as PaymentOrder | undefined };
-    } catch {
-      return { ok: false };
     }
   };
 
@@ -1156,11 +1018,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       sellerName: item.sellerName,
       sellerEmail: item.sellerEmail,
       sellerDepartment: item.department,
-      sellerPaymentQr: item.sellerPaymentQr,
-      sellerUpiId: item.sellerUpiId,
       listedPriceInr: listedTotal,
       amountInr: finalAmount,
-      paymentMethod: options?.paymentMethod || 'Google Pay (GPay)',
+      paymentMethod:
+        options?.paymentMethod ||
+        (item.action === 'Rent' ? 'Mutual Deal (Settle with Owner)' : 'Cash on Campus Handover'),
       negotiationId: acceptedNeg?.id || options?.negotiationId,
       rentWeeks: item.action === 'Rent' ? rentWeeks : undefined,
       rentReturnDate: options?.rentReturnDate,
@@ -1171,45 +1033,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const closeQuickCheckout = () => setQuickCheckoutRequest(null);
-
-  const saveSellerPaymentQr = async (input: {
-    paymentQrImage?: string;
-    upiVpa?: string;
-    legalName?: string;
-    clearQr?: boolean;
-  }): Promise<{ ok: boolean; error?: string; payoutAccount?: SellerPayoutAccount }> => {
-    if (!requirePsgUser()) {
-      return { ok: false, error: 'Please sign in first.' };
-    }
-    const { res, data, networkError } = await fetchJsonWithRetry<{
-      ok?: boolean;
-      error?: string;
-      payoutAccount?: SellerPayoutAccount;
-      updatedUser?: StudentUser;
-      state?: ScopedServerState;
-    }>('/api/seller/payment-qr', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
-    if (!res || !data) {
-      const msg = networkError || 'Network error saving Payment QR Code.';
-      showToast(msg, 'error');
-      return { ok: false, error: msg };
-    }
-    if (!res.ok || !data.ok) {
-      const msg = data.error || 'Could not save Payment QR Code.';
-      showToast(msg, 'error');
-      return { ok: false, error: msg };
-    }
-    if (data.updatedUser) setUser(data.updatedUser);
-    if (data.state) applyServerState(data.state);
-    showToast(
-      input.clearQr
-        ? 'Payment QR Code removed.'
-        : 'Your UPI ID & Payment QR settings are saved! Buyers can scan & pay you directly.'
-    );
-    return { ok: true, payoutAccount: data.payoutAccount };
-  };
 
   // --- Buyer-Seller Negotiations ---
   const submitNegotiation = async (
@@ -1675,7 +1498,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const requestPasswordReset = async (
     email: string
-  ): Promise<{ ok: boolean; code?: string; error?: string }> => {
+  ): Promise<{ ok: boolean; message?: string; error?: string }> => {
     if (!isPsgCollegeEmail(email)) {
       return {
         ok: false,
@@ -1685,7 +1508,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const cleanEmail = email.trim().toLowerCase();
     const { res, data, networkError } = await fetchJsonWithRetry<{
       ok?: boolean;
-      code?: string;
+      message?: string;
       error?: string;
     }>('/api/auth/request-reset', {
       method: 'POST',
@@ -1697,8 +1520,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!res.ok || !data.ok) {
       return { ok: false, error: data.error || 'Could not issue reset code.' };
     }
-    showToast(`Verification code sent for ${cleanEmail}.`);
-    return { ok: true, code: data.code };
+    showToast(data.message || `Password reset request submitted for ${cleanEmail}.`);
+    return { ok: true, message: data.message };
   };
 
   const resetPasswordWithCode = async (
@@ -1785,16 +1608,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         updateTransactionReturnCheck,
         chargeDamageFine,
         createPaymentOrder,
-        submitQrPaymentProof,
-        confirmQrPayment,
-        requestSellerQrUpload,
         cancelPaymentOrder,
-        failPaymentOrder,
-        pollPaymentOrderStatus,
         quickCheckoutRequest,
         openQuickCheckout,
         closeQuickCheckout,
-        saveSellerPaymentQr,
         submitNegotiation,
         respondNegotiation,
         initiateMediation,

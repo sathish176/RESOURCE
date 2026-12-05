@@ -392,12 +392,18 @@ export default function HomePage({
                             onClick={() => onSelectResource(r)}
                             className="text-left rounded-xl bg-[#0B091E] border border-purple-500/20 p-2 hover:border-teal-400 transition group"
                           >
-                            <img
-                              src={r.images[0]}
-                              alt={r.name}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-14 object-cover rounded-lg mb-1.5 group-hover:scale-105 transition-transform"
-                            />
+                            {r.images[0] ? (
+                              <img
+                                src={r.images[0]}
+                                alt={r.name}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-14 object-cover rounded-lg mb-1.5 group-hover:scale-105 transition-transform"
+                              />
+                            ) : (
+                              <div className="w-full h-14 rounded-lg mb-1.5 bg-gradient-to-br from-[#142B45] via-[#1C1644] to-[#0B091D] flex items-center justify-center">
+                                <Layers className="w-5 h-5 text-teal-400" />
+                              </div>
+                            )}
                             <p className="text-[10px] font-bold text-white truncate">{r.name}</p>
                             <div className="flex items-center justify-between mt-1 font-mono-num">
                               <span className="text-[10px] font-extrabold text-teal-300">

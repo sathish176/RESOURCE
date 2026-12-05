@@ -92,12 +92,52 @@ function AppShell() {
   );
 }
 
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; errorMsg: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMsg: '' };
+  }
+
+  static getDerivedStateFromError(error: unknown) {
+    return {
+      hasError: true,
+      errorMsg: error instanceof Error ? error.message : 'Unexpected display error.',
+    };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-[#070615] text-slate-100 p-6">
+          <div className="max-w-md w-full rounded-3xl bg-[#110E28] border border-purple-500/35 p-6 text-center space-y-4">
+            <h1 className="text-xl font-black text-white">RE:SOURCE Temporarily Interrupted</h1>
+            <p className="text-xs text-slate-300">{this.state.errorMsg}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-5 py-2.5 rounded-xl gradient-btn text-xs font-bold text-white"
+            >
+              Reload Website
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
-    <BrowserRouter>
-      <AppProvider>
-        <AppShell />
-      </AppProvider>
-    </BrowserRouter>
+    <AppErrorBoundary>
+      <BrowserRouter>
+        <AppProvider>
+          <AppShell />
+        </AppProvider>
+      </BrowserRouter>
+    </AppErrorBoundary>
   );
 }

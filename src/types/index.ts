@@ -21,10 +21,6 @@ export type ResourceStatus = 'Available' | 'Sold' | 'Paused' | 'Reserved' | 'Com
 export type BorrowLifecycleStatus = 'Available' | 'Requested' | 'Borrowed' | 'Returned';
 
 export type PaymentMethod =
-  | 'Google Pay (GPay)'
-  | 'PhonePe'
-  | 'Paytm'
-  | 'BHIM / Other UPI'
   | 'Cash on Campus Handover'
   | 'Mutual Deal (Settle with Owner)';
 
@@ -35,18 +31,6 @@ export interface DepartmentInfo {
   accent: string;
   suggestions: string[];
   announcement: string;
-}
-
-export type SellerPayoutStatus = 'not_connected' | 'upi_active' | 'qr_active';
-
-export interface SellerPayoutAccount {
-  legalName: string;
-  upiVpa?: string;
-  paymentQrImage?: string;
-  qrUpdatedAt?: string;
-  status: SellerPayoutStatus;
-  lastCheckedAt?: string;
-  statusNote?: string;
 }
 
 export interface StudentUser {
@@ -63,7 +47,6 @@ export interface StudentUser {
   verified: boolean;
   greenPoints: number;
   bio?: string;
-  payoutAccount?: SellerPayoutAccount;
 }
 
 export interface RegisteredAccount extends StudentUser {
@@ -115,9 +98,6 @@ export interface ResourceItem {
   sellerWhatsapp?: string;
   sellerRating: number;
   verified: boolean;
-  sellerPaymentQr?: string;
-  sellerUpiId?: string;
-  sellerQrConfigured?: boolean;
   status: ResourceStatus;
   views: number;
   createdAt: string;
@@ -218,39 +198,15 @@ export interface CommunityPost {
   createdAt: string;
 }
 
-export type PaymentGatewayStatus =
-  | 'Created'
-  | 'Pending'
-  | 'Verification Pending'
-  | 'Paid'
-  | 'Failed'
-  | 'Cancelled'
-  | 'Timed Out'
-  | 'Campus Handover';
+export type PaymentGatewayStatus = 'Campus Handover' | 'Cancelled';
 
-export type SettlementMode = 'seller_qr_direct' | 'campus_handover';
+export type SettlementMode = 'campus_handover';
 
-export type SettlementStatus =
-  | 'Pending'
-  | 'Verification Pending'
-  | 'Confirmed by Seller'
-  | 'Verified by Admin'
-  | 'Failed'
-  | 'Cancelled'
-  | 'Campus Handover';
+export type SettlementStatus = 'Campus Handover' | 'Cancelled';
 
 export interface PaymentOrder {
   id: string;
-  gateway: 'seller_qr' | 'campus_handover';
-  gatewayOrderId?: string;
-  gatewayPaymentId?: string;
-  sellerQrImage?: string;
-  sellerUpiId?: string;
-  upiTransactionRef?: string;
-  paymentProofImage?: string;
-  qrConfirmedBySeller?: boolean;
-  qrConfirmedAt?: string;
-  verifiedByEmail?: string;
+  gateway: 'campus_handover';
   actionType: 'Purchase' | 'Rent' | 'Fine';
   resourceId: string;
   resourceName: string;
@@ -305,7 +261,6 @@ export interface CampusTransaction {
   sellerWhatsapp?: string;
   paymentMethod?: PaymentMethod;
   paymentReference?: string;
-  paymentProofImage?: string;
   paymentOrderId?: string;
   paymentStatus?: PaymentGatewayStatus;
   settlementSellerId?: string;
@@ -314,7 +269,6 @@ export interface CampusTransaction {
   settlementMode?: SettlementMode;
   settlementStatus?: SettlementStatus;
   settlementNote?: string;
-  verifiedByEmail?: string;
   negotiationId?: string;
   status: string;
   borrowStatus?: BorrowLifecycleStatus;
@@ -492,8 +446,6 @@ export interface PaymentCheckoutRequest {
   sellerName?: string;
   sellerEmail?: string;
   sellerDepartment?: DepartmentCode;
-  sellerPaymentQr?: string;
-  sellerUpiId?: string;
   listedPriceInr?: number;
   amountInr: number;
   paymentMethod: PaymentMethod;
@@ -504,12 +456,5 @@ export interface PaymentCheckoutRequest {
   rentMutualNote?: string;
   buyerPhone?: string;
   buyerWhatsapp?: string;
-}
-
-export interface SellerPayoutInput {
-  legalName: string;
-  upiVpa?: string;
-  paymentQrImage?: string;
-  clearQr?: boolean;
 }
 

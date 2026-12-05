@@ -108,7 +108,7 @@ export default function MediationHub({
   const [selectedTxToOpen, setSelectedTxToOpen] = useState<string>('');
   const [chatText, setChatText] = useState('');
   const [proposedFineInput, setProposedFineInput] = useState<string>('');
-  const [finePaymentMethod, setFinePaymentMethod] = useState<PaymentMethod>('Google Pay (GPay)');
+  const [finePaymentMethod, setFinePaymentMethod] = useState<PaymentMethod>('Mutual Deal (Settle with Owner)');
 
   // Fine Calculator State
   const [calcCategory, setCalcCategory] = useState<string>(categories[0] || 'Electronics & IoT Kits');
@@ -467,44 +467,44 @@ export default function MediationHub({
                 (activeCase.agreedFineAmount || 0) > 0 &&
                 isBuyerInActiveCase &&
                 onPayAgreedFine && (
-                  <div className="p-3 rounded-xl bg-teal-500/15 border border-teal-400/35 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold text-teal-200 flex items-center gap-1.5">
-                      <Handshake className="w-4 h-4" /> Mutual Fine Agreed: ₹{activeCase.agreedFineAmount}
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        value={finePaymentMethod}
-                        onChange={(e) => setFinePaymentMethod(e.target.value as PaymentMethod)}
-                        className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white text-xs"
-                      >
-                        {([
-                          'Google Pay (GPay)',
-                          'PhonePe',
-                          'Paytm',
-                          'BHIM / Other UPI',
-                          'Cash on Campus Handover',
-                          'Mutual Deal (Settle with Owner)',
-                        ] as PaymentMethod[]).map((m) => (
-                          <option key={m}>{m}</option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onPayAgreedFine({
-                            actionType: 'Fine',
-                            resourceId: activeCase.resourceId,
-                            resourceName: activeCase.resourceName,
-                            amountInr: activeCase.agreedFineAmount || 0,
-                            paymentMethod: finePaymentMethod,
-                            fineTxId: activeCase.transactionId,
-                          })
-                        }
-                        className="px-3.5 py-1.5 rounded-lg gradient-btn text-white font-bold flex items-center gap-1.5"
-                      >
-                        <Wallet className="w-3.5 h-3.5" /> Pay Agreed Fine ₹{activeCase.agreedFineAmount}
-                      </button>
+                  <div className="p-3 rounded-xl bg-teal-500/15 border border-teal-400/35 space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-teal-200 flex items-center gap-1.5">
+                        <Handshake className="w-4 h-4" /> Mutual Fine Agreed: ₹{activeCase.agreedFineAmount}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={finePaymentMethod}
+                          onChange={(e) => setFinePaymentMethod(e.target.value as PaymentMethod)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white text-xs"
+                        >
+                          {(['Mutual Deal (Settle with Owner)', 'Cash on Campus Handover'] as PaymentMethod[]).map(
+                            (m) => (
+                              <option key={m}>{m}</option>
+                            )
+                          )}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onPayAgreedFine({
+                              actionType: 'Fine',
+                              resourceId: activeCase.resourceId,
+                              resourceName: activeCase.resourceName,
+                              amountInr: activeCase.agreedFineAmount || 0,
+                              paymentMethod: finePaymentMethod,
+                              fineTxId: activeCase.transactionId,
+                            })
+                          }
+                          className="px-3.5 py-1.5 rounded-lg gradient-btn text-white font-bold flex items-center gap-1.5"
+                        >
+                          <Wallet className="w-3.5 h-3.5" /> Confirm Mutual Fine ₹{activeCase.agreedFineAmount}
+                        </button>
+                      </div>
                     </div>
+                    <p className="text-[11px] text-amber-200/90">
+                      Online payment is coming soon — settle agreed fines mutually via Campus Handover or direct deal.
+                    </p>
                   </div>
                 )}
 

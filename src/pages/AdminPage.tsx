@@ -15,8 +15,6 @@ import {
   RefreshCw,
   Activity,
   Laptop,
-  QrCode,
-  XCircle,
 } from 'lucide-react';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
 import { useApp } from '../context/AppContext';
@@ -43,6 +41,7 @@ interface AdminAnalyticsPayload {
   searchLogs: SearchLog[];
   transactions: CampusTransaction[];
   reports: ModerationReport[];
+  pendingResets?: Array<{ email: string; code: string; requestedAt: string }>;
 }
 
 export default function AdminPage() {
@@ -63,14 +62,12 @@ export default function AdminPage() {
     updateResourceStatus,
     deleteResource,
     updateAccountDetails,
-    confirmQrPayment,
     showToast,
   } = useApp();
 
   const [analytics, setAnalytics] = useState<AdminAnalyticsPayload | null>(null);
   const [loadingAnalytics, setLoadingAnalytics] = useState(false);
   const [analyticsError, setAnalyticsError] = useState('');
-  const [verifyingOrderId, setVerifyingOrderId] = useState<string | null>(null);
   const [newAnnounce, setNewAnnounce] = useState(announcement);
   const [newCategory, setNewCategory] = useState('');
   const [editingEmail, setEditingEmail] = useState<string | null>(null);
@@ -111,6 +108,7 @@ export default function AdminPage() {
           searchLogs: data.searchLogs || [],
           transactions: data.transactions || [],
           reports: data.reports || [],
+          pendingResets: data.pendingResets || [],
         });
       }
     } catch {
@@ -416,88 +414,7 @@ export default function AdminPage() {
         </div>
       </div>
 
-      {/* Creator Analytics 2: Complete Buy & Sell Ledger + Admin UPI Verification */}
-      {(() => {
-        const pendingVerificationTxs = transactions.filter(
-          (tx) => tx.paymentStatus === 'Verification Pending' && tx.paymentOrderId
-        );
-        if (pendingVerificationTxs.length === 0) return null;
-        return (
-          <div className="glass-card rounded-3xl p-6 border border-amber-400/35 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-bold text-amber-200 flex items-center gap-2">
-                <QrCode className="w-4 h-4 text-amber-300" /> UPI Payment Verification Queue ({pendingVerificationTxs.length})
-              </h2>
-              <span className="text-xs text-slate-300">Verify buyer UTR/RRN &amp; mark Paid or Failed</span>
-            </div>
-            <div className="grid md:grid-cols-2 gap-3">
-              {pendingVerificationTxs.map((tx) => (
-                <div key={tx.id} className="p-4 rounded-2xl bg-[#0A081C] border border-amber-400/30 text-xs space-y-2">
-                  <div className="flex justify-between items-start gap-2">
-                    <div>
-                      <p className="font-bold text-white text-sm">{tx.resourceName}</p>
-                      <p className="text-slate-300 mt-0.5">
-                        Buyer: <strong>{tx.buyerName}</strong> → Seller: <strong>{tx.sellerName || tx.counterpartName}</strong>
-                      </p>
-                      <p className="text-teal-300 font-mono-num mt-0.5">
-                        {tx.paymentMethod} · UTR: <strong>{tx.paymentReference || 'N/A'}</strong>
-                      </p>
-                    </div>
-                    <span className="font-mono-num font-black text-teal-300 text-base">₹{tx.amount}</span>
-                  </div>
-                  {tx.paymentProofImage && (
-                    <a
-                      href={tx.paymentProofImage}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-2 text-[11px] text-teal-200 underline"
-                    >
-                      <img
-                        src={tx.paymentProofImage}
-                        alt="Buyer UPI Screenshot"
-                        className="w-11 h-11 rounded-lg object-cover border border-teal-400/40"
-                      />
-                      View Payment Screenshot
-                    </a>
-                  )}
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={verifyingOrderId === tx.paymentOrderId}
-                      onClick={async () => {
-                        setVerifyingOrderId(tx.paymentOrderId || null);
-                        const r = await confirmQrPayment({ orderId: tx.paymentOrderId!, confirmed: true });
-                        setVerifyingOrderId(null);
-                        if (r.ok) void fetchAnalytics();
-                      }}
-                      className="px-3.5 py-1.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 font-extrabold inline-flex items-center gap-1 disabled:opacity-50"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Verify &amp; Mark Paid
-                    </button>
-                    <button
-                      type="button"
-                      disabled={verifyingOrderId === tx.paymentOrderId}
-                      onClick={async () => {
-                        setVerifyingOrderId(tx.paymentOrderId || null);
-                        const r = await confirmQrPayment({
-                          orderId: tx.paymentOrderId!,
-                          confirmed: false,
-                          note: 'Payment could not be verified by Admin.',
-                        });
-                        setVerifyingOrderId(null);
-                        if (r.ok) void fetchAnalytics();
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-rose-200 font-bold inline-flex items-center gap-1 disabled:opacity-50"
-                    >
-                      <XCircle className="w-3.5 h-3.5" /> Mark Failed
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        );
-      })()}
+      {/* Creator Analytics 2: Complete Buy & Sell Ledger */}
 
       <div className="glass-card rounded-3xl p-6 space-y-4">
         <div className="flex items-center justify-between">
@@ -532,7 +449,6 @@ export default function AdminPage() {
                 {tx.paymentMethod && (
                   <p className="text-[11px] text-teal-300 flex flex-wrap items-center gap-1 font-mono-num">
                     <Wallet className="w-3 h-3" /> {tx.paymentMethod}{' '}
-                    {tx.paymentReference ? `(UTR: ${tx.paymentReference})` : ''}{' '}
                     {tx.paymentStatus ? `· [${tx.paymentStatus}]` : ''}
                   </p>
                 )}
@@ -601,6 +517,19 @@ export default function AdminPage() {
       <div className="grid lg:grid-cols-2 gap-6">
         <div className="glass-card rounded-2xl p-6 space-y-3">
           <h2 className="font-bold text-white">Registered PSG iTech Members ({registeredAccounts.length})</h2>
+          {analytics?.pendingResets && analytics.pendingResets.length > 0 && (
+            <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-400/35 text-xs space-y-1.5">
+              <p className="font-bold text-amber-200">Pending Password Reset Requests ({analytics.pendingResets.length})</p>
+              {analytics.pendingResets.map((pr) => (
+                <div key={pr.email} className="flex flex-wrap items-center justify-between gap-2 text-slate-200 font-mono-num">
+                  <span>{pr.email}</span>
+                  <span className="px-2 py-0.5 rounded bg-black/40 text-amber-300 font-black">
+                    Code: {pr.code}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
           {registeredAccounts.length === 0 ? (
             <p className="text-xs text-slate-400">No registered members yet.</p>
           ) : (
@@ -635,18 +564,6 @@ export default function AdminPage() {
                       </p>
                       <p className="text-[11px] text-teal-300 font-mono-num">
                         Ph: {acc.phone} · WA: {acc.whatsapp}
-                      </p>
-                      <p className="text-[11px] text-slate-400 font-mono-num mt-0.5">
-                        Seller UPI / QR:{' '}
-                        {acc.payoutAccount?.upiVpa || acc.payoutAccount?.paymentQrImage ? (
-                          <span className="text-teal-300 font-bold">
-                            {acc.payoutAccount.upiVpa ? `UPI: ${acc.payoutAccount.upiVpa}` : ''}
-                            {acc.payoutAccount.upiVpa && acc.payoutAccount.paymentQrImage ? ' · ' : ''}
-                            {acc.payoutAccount.paymentQrImage ? 'QR Screenshot Active' : ''}
-                          </span>
-                        ) : (
-                          'Not configured'
-                        )}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
