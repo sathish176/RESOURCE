@@ -255,6 +255,16 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null);
 
+export async function readJsonSafe<T = Record<string, unknown>>(res: Response): Promise<T | null> {
+  const ct = String(res.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('application/json')) return null;
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const loadUiPrefs = () => {
     try {
@@ -356,13 +366,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       for (let attempt = 0; attempt <= retries; attempt++) {
         try {
           const res = await apiFetch(input, init);
-          const contentType = String(res.headers.get('content-type') || '').toLowerCase();
           if (res.status >= 502 && res.status <= 504 && attempt < retries) {
             await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
             continue;
           }
-          if (!contentType.includes('application/json')) {
-            if (attempt < retries) {
+          const data = await readJsonSafe<T>(res);
+          if (!data) {
+            if (res.status !== 404 && attempt < retries) {
               await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
               continue;
             }
@@ -371,11 +381,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               data: null,
               networkError:
                 res.status === 404
-                  ? 'API endpoint unreachable (HTTP 404). Please refresh the page and ensure the app server is running.'
+                  ? 'API endpoint unreachable (HTTP 404). Make sure you are opening the live app server URL and refresh the page.'
                   : `Unexpected server response (HTTP ${res.status}). Please refresh the page and try again.`,
             };
           }
-          const data = (await res.json()) as T;
           return { res, data };
         } catch (err) {
           lastError =
@@ -429,9 +438,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         clearAuthLocal();
         return;
       }
-      const ct = String(res.headers.get('content-type') || '').toLowerCase();
-      if (!ct.includes('application/json')) return;
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; state?: ScopedServerState }>(res);
       if (res.ok && data?.ok && data?.state) {
         applyServerState(data.state);
       }
@@ -549,7 +556,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const publicTimer = window.setInterval(async () => {
         try {
           const res = await fetch('/api/public-metrics');
-          const data = await res.json();
+          const data = await readJsonSafe<{ ok?: boolean; metrics?: PublicMetrics }>(res);
           if (data?.ok && data?.metrics) setPublicMetrics(data.metrics);
         } catch {
           // Ignore
@@ -573,7 +580,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               showToast('Session expired after 10 minutes of inactivity. Please sign in again.', 'error');
               return;
             }
-            const data = await res.json();
+            const data = await readJsonSafe<{ metrics?: PublicMetrics }>(res);
             if (data?.metrics) setPublicMetrics(data.metrics);
           })
           .catch(() => {});
@@ -583,12 +590,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const verifySessionStillActive = async () => {
       try {
         const res = await apiFetch('/api/auth/session');
-        const data = await res.json();
-        if (data?.metrics) setPublicMetrics(data.metrics);
-        if (!data?.authenticated) {
+        const data = await readJsonSafe<{
+          metrics?: PublicMetrics;
+          authenticated?: boolean;
+          state?: ScopedServerState;
+        }>(res);
+        if (!data) return;
+        if (data.metrics) setPublicMetrics(data.metrics);
+        if (!data.authenticated) {
           clearAuthLocal();
           showToast('Session expired after 10 minutes of inactivity. Please sign in again.', 'error');
-        } else if (data?.state) {
+        } else if (data.state) {
           applyServerState(data.state);
         }
       } catch {
@@ -755,7 +767,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           sellerWhatsapp,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Could not save listing.', 'error');
         return false;
@@ -785,7 +797,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'PATCH',
         body: JSON.stringify({ status }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Failed to update listing status.', 'error');
         return;
@@ -803,7 +815,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const res = await apiFetch(`/api/resources/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Failed to remove listing.', 'error');
         return;
@@ -848,7 +860,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           buyerWhatsapp,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || `Unable to submit ${type} request.`, 'error');
         return false;
@@ -870,7 +882,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'PATCH',
         body: JSON.stringify({ status, borrowStatus }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Could not update transaction status.', 'error');
         return;
@@ -896,7 +908,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'PATCH',
         body: JSON.stringify(updates),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
       if (res.ok && data?.state) {
         applyServerState(data.state);
       }
@@ -912,7 +924,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ fineAmount, damageNote }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Could not charge damage fine.', 'error');
         return false;
@@ -1066,7 +1078,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           buyerWhatsapp,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Could not submit negotiation offer.', 'error');
         return false;
@@ -1092,7 +1104,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ status, counterPrice, message }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Could not respond to negotiation.', 'error');
         return false;
@@ -1118,13 +1130,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ transactionId }),
       });
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
+      const data = await readJsonSafe<{
+        ok?: boolean;
+        error?: string;
+        mediationCase?: MediationCase;
+        state?: ScopedServerState;
+      }>(res);
+      if (!res.ok || !data?.ok || !data?.mediationCase) {
         showToast(data?.error || 'Unable to open Mediation Hub.', 'error');
         return null;
       }
       if (data.state) applyServerState(data.state);
-      return data.mediationCase as MediationCase;
+      return data.mediationCase;
     } catch {
       showToast('Network error opening Mediation Hub.', 'error');
       return null;
@@ -1142,7 +1159,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ text, suggestedFineAmount }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Could not send mediation message.', 'error');
         return false;
@@ -1162,7 +1179,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ amount }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Could not finalize mutual settlement.', 'error');
         return false;
@@ -1184,7 +1201,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ rating, text }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
       if (res.ok && data?.state) {
         applyServerState(data.state);
         showToast('Rating & review added!');
@@ -1201,7 +1218,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify(reqForm),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Could not post request.', 'error');
         return;
@@ -1217,7 +1234,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!requirePsgUser()) return;
     try {
       const res = await apiFetch(`/api/requests/${encodeURIComponent(reqId)}/respond`, { method: 'POST' });
-      const data = await res.json();
+      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
       if (res.ok && data?.state) {
         applyServerState(data.state);
         showToast('Response sent to PSG iTech requester.');
@@ -1234,7 +1251,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify(postForm),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
       if (res.ok && data?.state) {
         applyServerState(data.state);
         showToast('Published to PSG iTech Community.');
@@ -1248,7 +1265,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!requirePsgUser()) return;
     try {
       const res = await apiFetch(`/api/posts/${encodeURIComponent(postId)}/like`, { method: 'POST' });
-      const data = await res.json();
+      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
       if (res.ok && data?.state) applyServerState(data.state);
     } catch {
       // Ignore
@@ -1262,7 +1279,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ text }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
       if (res.ok && data?.state) applyServerState(data.state);
     } catch {
       // Ignore
@@ -1276,7 +1293,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ withName, text }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
       if (res.ok && data?.state) {
         applyServerState(data.state);
         showToast(`Message sent to ${withName}`);
@@ -1325,7 +1342,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ name: trimmed }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
       if (res.ok && data?.state) {
         applyServerState(data.state);
         showToast(`Added category "${trimmed}".`);
@@ -1368,7 +1385,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ targetEmail: cleanEmail, updates }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{
+        ok?: boolean;
+        error?: string;
+        updatedUser?: StudentUser;
+        state?: ScopedServerState;
+      }>(res);
       if (!res.ok || !data?.ok) {
         showToast(data?.error || 'Could not update account details.', 'error');
         return false;
@@ -1392,7 +1414,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ text }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
       if (res.ok && data?.state) {
         applyServerState(data.state);
         showToast('Top announcement updated by Main Creator.');
@@ -1553,7 +1575,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const logoutUser = async () => {
     try {
       const res = await apiFetch('/api/auth/logout', { method: 'POST' });
-      const data = await res.json();
+      const data = await readJsonSafe<{ metrics?: PublicMetrics }>(res);
       if (data?.metrics) setPublicMetrics(data.metrics);
     } catch {
       // Ignore network error

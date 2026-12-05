@@ -21,7 +21,7 @@ import {
   Box,
   Megaphone,
 } from 'lucide-react';
-import { useApp } from '../context/AppContext';
+import { useApp, readJsonSafe } from '../context/AppContext';
 import { DEPARTMENTS, ASSETS, calculateRecommendedPrice, formatWhatsAppLink } from '../data/mockData';
 import ResourceCard from '../components/ResourceCard';
 import MediationHub from '../components/MediationHub';
@@ -168,7 +168,11 @@ export function UploadResourcePage() {
           categories,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{
+        ok?: boolean;
+        error?: string;
+        recognition?: AiImageRecognitionResult;
+      }>(res);
       if (!res.ok || !data?.ok || !data?.recognition) {
         const msg = data?.error || 'AI Image Recognition could not identify the photo.';
         setAiRecognitionError(msg);
@@ -1123,7 +1127,11 @@ export function BorrowPage({ onSelectResource }: { onSelectResource: (item: Reso
           returnImage: returnPhoto,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{
+        ok?: boolean;
+        error?: string;
+        report?: import('../types').AiReturnCheckResult;
+      }>(res);
       if (!res.ok || !data?.ok || !data?.report) {
         const msg = data?.error || 'AI Return Verification failed.';
         setAiCheckErrorMap((prev) => ({ ...prev, [txId]: msg }));

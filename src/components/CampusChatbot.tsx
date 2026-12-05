@@ -13,7 +13,7 @@ import {
   MessageSquareText,
   Box,
 } from 'lucide-react';
-import { useApp } from '../context/AppContext';
+import { useApp, readJsonSafe } from '../context/AppContext';
 
 type ChatRoleMode = 'advisor' | 'fast';
 
@@ -29,7 +29,7 @@ interface ChatTurn {
 const CHAT_STORAGE_PREFIX = 'resource_psgitech_chat_v1_';
 
 export default function CampusChatbot() {
-  const { user, resources, apiFetch } = useApp();
+  const { user, apiFetch } = useApp();
   const location = useLocation();
   const [open, setOpen] = useState(false);
   const [roleMode, setRoleMode] = useState<ChatRoleMode>('advisor');
@@ -114,19 +114,18 @@ export default function CampusChatbot() {
             department: user.department,
             academicYear: user.academicYear,
           },
-          resources: resources.slice(0, 40),
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = await readJsonSafe<{
         ok?: boolean;
         reply?: string;
         model?: string;
         error?: string;
-      };
+      }>(res);
 
-      if (!res.ok || !data.ok || !data.reply) {
-        throw new Error(data.error || 'Unable to get a response from Gemini.');
+      if (!res.ok || !data?.ok || !data.reply) {
+        throw new Error(data?.error || 'Unable to get a response from Gemini.');
       }
 
       const botTurn: ChatTurn = {

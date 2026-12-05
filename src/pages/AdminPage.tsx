@@ -17,7 +17,7 @@ import {
   Laptop,
 } from 'lucide-react';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
-import { useApp } from '../context/AppContext';
+import { useApp, readJsonSafe } from '../context/AppContext';
 import { ALL_CREATORS, DEPARTMENTS, getCreatorByEmail, MAIN_CREATOR } from '../data/mockData';
 import type {
   AcademicYear,
@@ -95,8 +95,20 @@ export default function AdminPage() {
     setAnalyticsError('');
     try {
       const resp = await apiFetch('/api/admin/analytics');
-      const data = await resp.json();
-      if (!resp.ok || !data?.ok) {
+      const data = await readJsonSafe<{
+        ok?: boolean;
+        error?: string;
+        metrics?: PublicMetrics;
+        registeredAccounts?: RegisteredAccount[];
+        activeSessions?: ActiveSessionInfo[];
+        visitLogs?: VisitorLog[];
+        loginEvents?: LoginEvent[];
+        searchLogs?: SearchLog[];
+        transactions?: CampusTransaction[];
+        reports?: ModerationReport[];
+        pendingResets?: Array<{ email: string; code: string; requestedAt: string }>;
+      }>(resp);
+      if (!resp.ok || !data?.ok || !data.metrics) {
         setAnalyticsError(data?.error || 'Failed to load admin analytics.');
       } else {
         setAnalytics({

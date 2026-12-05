@@ -1925,7 +1925,13 @@ async function startServer() {
       }
       if (order.actionType === 'Purchase') {
         campusState.resources = campusState.resources.map((r) =>
-          r.id === order.resourceId && r.status === 'Reserved' ? { ...r, status: 'Available' } : r
+          r.id === order.resourceId
+            ? {
+                ...r,
+                quantity: r.quantity + 1,
+                status: r.status === 'Reserved' || r.status === 'Sold' ? 'Available' : r.status,
+              }
+            : r
         );
       }
       persistState();

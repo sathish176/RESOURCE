@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import { Search, LayoutGrid, List, Sparkles, Loader2, AlertCircle, Layers } from 'lucide-react';
-import { useApp } from '../context/AppContext';
+import { useApp, readJsonSafe } from '../context/AppContext';
 import { DEPARTMENTS } from '../data/mockData';
 import ResourceCard from '../components/ResourceCard';
 import type { AiSmartMatchItem, ResourceItem } from '../types';
@@ -54,10 +54,9 @@ export default function MarketplacePage({
           query: trimmed,
           department: user?.department || dept,
           academicYear: user?.academicYear || year,
-          resources,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; summary?: string; matches?: AiSmartMatchItem[] }>(res);
       if (!res.ok || !data?.ok) {
         const errMsg = data?.error || 'AI Smart Matching could not complete.';
         setAiError(errMsg);
