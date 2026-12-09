@@ -6,7 +6,6 @@ import http2 from 'http2';
 import https from 'https';
 import net from 'net';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import type { TLSSocket } from 'tls';
 import type {
   DiagnosticStatus,
@@ -32,10 +31,10 @@ import type {
 } from '../types/network.ts';
 import { ALL_DNS_RECORD_TYPES } from '../types/network.ts';
 import type { StudentUser } from '../types/index.ts';
+import { hasRemoteKv, loadRemoteJson, resolveDataDir, scheduleRemoteJsonSave } from './kvStore.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DATA_DIR = path.resolve(__dirname, '../../.data');
+const NETWORK_KV_KEY = 'resource:network-diagnostics:v1';
+const DATA_DIR = resolveDataDir();
 const DIAGNOSTICS_FILE = path.join(DATA_DIR, 'network-diagnostics.json');
 
 export const ALLOWED_PORT_CATALOG: Record<number, string> = {
@@ -96,26 +95,31 @@ function createDefaultStore(): DiagnosticsStore {
   };
 }
 
+function sanitizeParsedStore(parsed: Partial<DiagnosticsStore>): DiagnosticsStore {
+  const base = createDefaultStore();
+  return {
+    config: {
+      allowedPorts:
+        Array.isArray(parsed.config?.allowedPorts) && parsed.config.allowedPorts.length > 0
+          ? parsed.config.allowedPorts.filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
+          : base.config.allowedPorts,
+      probeTimeoutMs: Math.min(10000, Math.max(1000, Number(parsed.config?.probeTimeoutMs) || 4000)),
+      maxPortsPerTest: Math.min(8, Math.max(1, Number(parsed.config?.maxPortsPerTest) || 5)),
+      rateLimitPerMinute: Math.min(120, Math.max(5, Number(parsed.config?.rateLimitPerMinute) || 24)),
+    },
+    savedTests: Array.isArray(parsed.savedTests) ? parsed.savedTests : [],
+    executions: Array.isArray(parsed.executions) ? parsed.executions : [],
+    securityEvents: Array.isArray(parsed.securityEvents) ? parsed.securityEvents : [],
+  };
+}
+
 function loadStore(): DiagnosticsStore {
   const base = createDefaultStore();
   try {
     if (fs.existsSync(DIAGNOSTICS_FILE)) {
       const raw = fs.readFileSync(DIAGNOSTICS_FILE, 'utf-8');
       const parsed = JSON.parse(raw) as Partial<DiagnosticsStore>;
-      return {
-        config: {
-          allowedPorts:
-            Array.isArray(parsed.config?.allowedPorts) && parsed.config.allowedPorts.length > 0
-              ? parsed.config.allowedPorts.filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
-              : base.config.allowedPorts,
-          probeTimeoutMs: Math.min(10000, Math.max(1000, Number(parsed.config?.probeTimeoutMs) || 4000)),
-          maxPortsPerTest: Math.min(8, Math.max(1, Number(parsed.config?.maxPortsPerTest) || 5)),
-          rateLimitPerMinute: Math.min(120, Math.max(5, Number(parsed.config?.rateLimitPerMinute) || 24)),
-        },
-        savedTests: Array.isArray(parsed.savedTests) ? parsed.savedTests : [],
-        executions: Array.isArray(parsed.executions) ? parsed.executions : [],
-        securityEvents: Array.isArray(parsed.securityEvents) ? parsed.securityEvents : [],
-      };
+      return sanitizeParsedStore(parsed);
     }
   } catch (err) {
     console.warn('[RE:SOURCE Diagnostics] Failed to load diagnostics store, using defaults:', err);
@@ -124,8 +128,21 @@ function loadStore(): DiagnosticsStore {
 }
 
 let store: DiagnosticsStore = loadStore();
+let lastKvSyncAt = 0;
+
+export async function syncDiagnosticsFromKv(force = false): Promise<void> {
+  if (!hasRemoteKv()) return;
+  const now = Date.now();
+  if (!force && lastKvSyncAt > 0 && now - lastKvSyncAt < 3000) return;
+  const remote = await loadRemoteJson<Partial<DiagnosticsStore>>(NETWORK_KV_KEY);
+  lastKvSyncAt = Date.now();
+  if (remote && typeof remote === 'object') {
+    store = sanitizeParsedStore(remote);
+  }
+}
 
 function persistStore() {
+  scheduleRemoteJsonSave(NETWORK_KV_KEY, store);
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const tmp = `${DIAGNOSTICS_FILE}.tmp`;

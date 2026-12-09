@@ -481,20 +481,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [fetchJsonWithRetry, applyServerState, clearAuthLocal]);
 
-  // Real-time WebSocket connection + public metrics sync
+  // Real-time WebSocket connection + public metrics sync (gracefully skips retries in serverless envs)
   useEffect(() => {
     let cancelled = false;
     let reconnectTimer: number | undefined;
     let attempt = 0;
+    let openedOnce = false;
 
     const connect = () => {
       if (cancelled) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws`;
-      const ws = new WebSocket(wsUrl);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch {
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
+        openedOnce = true;
         attempt = 0;
         if (authTokenRef.current) {
           ws.send(JSON.stringify({ type: 'auth', token: authTokenRef.current }));
@@ -524,13 +531,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ws.onclose = () => {
         if (wsRef.current === ws) wsRef.current = null;
         if (cancelled) return;
-        attempt = Math.min(attempt + 1, 5);
-        const delay = Math.min(15000, 1000 * Math.pow(2, attempt));
+        attempt += 1;
+        // On serverless platforms (e.g. Vercel) without persistent /ws, stop retrying cleanly and rely on HTTP sync
+        if (!openedOnce && attempt >= 2) {
+          return;
+        }
+        const capped = Math.min(attempt, 5);
+        const delay = Math.min(15000, 1000 * Math.pow(2, capped));
         reconnectTimer = window.setTimeout(connect, delay);
       };
 
       ws.onerror = () => {
-        // Close will trigger reconnect
+        // Close will trigger cleanup/retry
       };
     };
 
