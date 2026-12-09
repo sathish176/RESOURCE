@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Megaphone,
   CheckCircle2,
@@ -15,6 +16,7 @@ import {
   RefreshCw,
   Activity,
   Laptop,
+  Shield,
 } from 'lucide-react';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
 import { useApp, readJsonSafe } from '../context/AppContext';
@@ -216,7 +218,13 @@ export default function AdminPage() {
           <h1 className="text-3xl font-black text-white mt-1">Main Creator Insights &amp; Website Controls</h1>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Link
+            to="/network-security/admin"
+            className="px-3.5 py-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-xs font-bold text-sky-200 flex items-center gap-1.5"
+          >
+            <Shield className="w-3.5 h-3.5" /> Network Security Admin
+          </Link>
           <button
             type="button"
             onClick={() => void fetchAnalytics()}

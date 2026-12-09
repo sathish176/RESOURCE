@@ -124,6 +124,7 @@ export function Navbar() {
     { label: 'Exchange', to: '/exchange' },
     { label: 'Donate', to: '/donate' },
     { label: '3D Lab', to: '/3d-inspector' },
+    { label: 'Security Lab', to: '/network-security' },
     { label: 'Community', to: '/community' },
     { label: 'Impact', to: '/impact' },
   ];
@@ -156,7 +157,9 @@ export function Navbar() {
           {/* Desktop Links */}
           <div className="hidden xl:flex items-center gap-0.5 min-w-0">
             {navItems.map((item) => {
-              const active = location.pathname === item.to;
+              const itemPath = item.to.split('?')[0];
+              const active =
+                itemPath === '/' ? location.pathname === '/' : location.pathname.startsWith(itemPath);
               return (
                 <Link
                   key={item.label}
@@ -1233,6 +1236,7 @@ export function Footer() {
             <li><Link to="/donate" className="hover:text-white">Donate (Pass It On)</Link></li>
             <li><Link to="/borrow" className="hover:text-white">Rent &amp; Borrow</Link></li>
             <li><Link to="/3d-inspector" className="hover:text-white">3D Kit Inspector</Link></li>
+            <li><Link to="/network-security" className="hover:text-white">Network Security &amp; Diagnostics</Link></li>
             <li><Link to="/exchange" className="hover:text-white">Exchange (Swap It)</Link></li>
           </ul>
         </div>
@@ -1242,6 +1246,8 @@ export function Footer() {
           <ul className="space-y-2 text-sm text-slate-400">
             <li><Link to="/community" className="hover:text-white">Community</Link></li>
             <li><Link to="/requests" className="hover:text-white">Need It? Board</Link></li>
+            <li><Link to="/network-security/firewall" className="hover:text-white">Firewall Testing</Link></li>
+            <li><Link to="/network-security/dns" className="hover:text-white">DNS Resolution Lab</Link></li>
             <li><Link to="/impact" className="hover:text-white">How It Works &amp; Impact</Link></li>
             <li><Link to="/upload" className="hover:text-white">Share a Resource</Link></li>
             <li><Link to="/dashboard" className="hover:text-white">Student Dashboard</Link></li>

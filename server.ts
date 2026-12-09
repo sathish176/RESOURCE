@@ -43,6 +43,20 @@ import type {
   StudentUser,
   VisitorLog,
 } from './src/types/index.ts';
+import {
+  ALLOWED_PORT_CATALOG,
+  TargetSecurityError,
+  checkProbeRateLimit,
+  deleteUserTestHistory,
+  getAdminOverview,
+  getDashboardSummaryForUser,
+  logSecurityEvent,
+  runDnsPerformance,
+  runDnsResolution,
+  runFirewallDiagnostic,
+  saveUserTestHistory,
+  updateAdminConfig,
+} from './src/server/networkDiagnostics.ts';
 
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 const SESSION_COOKIE_NAME = 'resource_session';
@@ -2830,6 +2844,190 @@ async function startServer() {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'AI Chat failed.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // --- NETWORK SECURITY & DIAGNOSTICS MODULE (Authenticated + Admin RBAC) ---
+  function requireNetworkAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+    requireAuth(req, res, () => {
+      if (!req.authUser || !isMainCreatorEmail(req.authUser.email)) {
+        logSecurityEvent({
+          userEmail: req.authUser?.email || 'unknown',
+          target: req.originalUrl,
+          eventType: 'UNAUTHORIZED_ADMIN',
+          severity: 'HIGH',
+          detail: 'Non-admin account attempted to access Main Creator network diagnostics controls.',
+        });
+        return res.status(403).json({ ok: false, error: 'Forbidden: Main Creator admin privileges required.' });
+      }
+      next();
+    });
+  }
+
+  app.get('/api/network/summary', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const summary = getDashboardSummaryForUser(req.authUser!);
+      return res.json({ ok: true, summary, portCatalog: ALLOWED_PORT_CATALOG });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load network diagnostics summary.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/network/firewall-test', requireAuth, async (req: AuthedRequest, res) => {
+    const target = String(req.body?.target || '').trim();
+    const user = req.authUser!;
+    const rl = checkProbeRateLimit(user.email, target);
+    if (!rl.allowed) {
+      return res.status(429).json({
+        ok: false,
+        error: `Rate limit exceeded. Please wait ${rl.retryAfterSec || 15}s before running another diagnostic probe.`,
+      });
+    }
+    try {
+      const ports = Array.isArray(req.body?.ports) ? req.body.ports.map((p: unknown) => Number(p)) : undefined;
+      const result = await runFirewallDiagnostic({ target, ports, user });
+      return res.json({ ok: true, result, summary: getDashboardSummaryForUser(user) });
+    } catch (err) {
+      if (err instanceof TargetSecurityError) {
+        logSecurityEvent({
+          userEmail: user.email,
+          target,
+          eventType: err.code,
+          severity: err.code === 'SSRF_BLOCKED' ? 'HIGH' : 'MEDIUM',
+          detail: err.message,
+        });
+        return res.status(400).json({ ok: false, error: err.message, code: err.code });
+      }
+      const msg = err instanceof Error ? err.message : 'Firewall diagnostic probe failed.';
+      return res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/network/dns-lookup', requireAuth, async (req: AuthedRequest, res) => {
+    const domain = String(req.body?.domain || '').trim();
+    const user = req.authUser!;
+    const rl = checkProbeRateLimit(user.email, domain);
+    if (!rl.allowed) {
+      return res.status(429).json({
+        ok: false,
+        error: `Rate limit exceeded. Please wait ${rl.retryAfterSec || 15}s before running another lookup.`,
+      });
+    }
+    try {
+      const recordTypes = Array.isArray(req.body?.recordTypes) ? req.body.recordTypes : undefined;
+      const resolver =
+        req.body?.resolver === 'google' || req.body?.resolver === 'quad9' ? req.body.resolver : 'cloudflare';
+      const result = await runDnsResolution({ domain, recordTypes, resolver, user });
+      return res.json({ ok: true, result, summary: getDashboardSummaryForUser(user) });
+    } catch (err) {
+      if (err instanceof TargetSecurityError) {
+        logSecurityEvent({
+          userEmail: user.email,
+          target: domain,
+          eventType: err.code,
+          severity: err.code === 'SSRF_BLOCKED' ? 'HIGH' : 'MEDIUM',
+          detail: err.message,
+        });
+        return res.status(400).json({ ok: false, error: err.message, code: err.code });
+      }
+      const msg = err instanceof Error ? err.message : 'DNS resolution lookup failed.';
+      return res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/network/dns-performance', requireAuth, async (req: AuthedRequest, res) => {
+    const domain = String(req.body?.domain || '').trim();
+    const user = req.authUser!;
+    const rl = checkProbeRateLimit(user.email, domain);
+    if (!rl.allowed) {
+      return res.status(429).json({
+        ok: false,
+        error: `Rate limit exceeded. Please wait ${rl.retryAfterSec || 15}s before running another benchmark.`,
+      });
+    }
+    try {
+      const recordType = typeof req.body?.recordType === 'string' ? req.body.recordType : 'A';
+      const result = await runDnsPerformance({
+        domain,
+        recordType: recordType as Parameters<typeof runDnsPerformance>[0]['recordType'],
+        user,
+      });
+      return res.json({ ok: true, result, summary: getDashboardSummaryForUser(user) });
+    } catch (err) {
+      if (err instanceof TargetSecurityError) {
+        logSecurityEvent({
+          userEmail: user.email,
+          target: domain,
+          eventType: err.code,
+          severity: err.code === 'SSRF_BLOCKED' ? 'HIGH' : 'MEDIUM',
+          detail: err.message,
+        });
+        return res.status(400).json({ ok: false, error: err.message, code: err.code });
+      }
+      const msg = err instanceof Error ? err.message : 'DNS performance benchmark failed.';
+      return res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/network/history', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const body = req.body || {};
+      const kind = body.kind;
+      if (kind !== 'firewall' && kind !== 'dns' && kind !== 'dns-performance') {
+        return res.status(400).json({ ok: false, error: 'Invalid test history kind.' });
+      }
+      if (!body.payload || typeof body.payload !== 'object') {
+        return res.status(400).json({ ok: false, error: 'Missing test result payload.' });
+      }
+      const saved = saveUserTestHistory({
+        user,
+        kind,
+        target: String(body.target || ''),
+        overallStatus: body.overallStatus || 'PASS',
+        summaryMetric: String(body.summaryMetric || ''),
+        latencyMs: typeof body.latencyMs === 'number' ? body.latencyMs : null,
+        payload: body.payload,
+      });
+      return res.json({ ok: true, saved, summary: getDashboardSummaryForUser(user) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save test history.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.delete('/api/network/history/:id', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const isAdmin = isMainCreatorEmail(user.email);
+      const removed = deleteUserTestHistory(String(req.params.id || ''), user, isAdmin);
+      if (!removed) {
+        return res.status(404).json({ ok: false, error: 'History item not found or unauthorized.' });
+      }
+      return res.json({ ok: true, summary: getDashboardSummaryForUser(user) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete history item.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.get('/api/network/admin/overview', requireNetworkAdmin, (_req: AuthedRequest, res) => {
+    try {
+      return res.json({ ok: true, overview: getAdminOverview(), portCatalog: ALLOWED_PORT_CATALOG });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load network admin overview.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.patch('/api/network/admin/config', requireNetworkAdmin, (req: AuthedRequest, res) => {
+    try {
+      const config = updateAdminConfig(req.body || {});
+      return res.json({ ok: true, config, overview: getAdminOverview() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update network diagnostics config.';
       return res.status(500).json({ ok: false, error: msg });
     }
   });

@@ -21,6 +21,7 @@ import DashboardPage from './pages/DashboardPage';
 import ImpactPage from './pages/ImpactPage';
 import AdminPage from './pages/AdminPage';
 import ThreeInspectorPage from './pages/ThreeInspectorPage';
+import NetworkSecurityPage from './pages/NetworkSecurityPage';
 import type { ResourceItem } from './types';
 
 function ScrollToTop() {
@@ -75,6 +76,11 @@ function AppShell() {
           <Route path="/impact" element={<ImpactPage />} />
           <Route path="/admin" element={<AdminPage />} />
           <Route path="/3d-inspector" element={<ThreeInspectorPage />} />
+          <Route path="/network-security" element={<NetworkSecurityPage />} />
+          <Route path="/network-security/firewall" element={<NetworkSecurityPage initialTab="firewall" />} />
+          <Route path="/network-security/dns" element={<NetworkSecurityPage initialTab="dns" />} />
+          <Route path="/network-security/history" element={<NetworkSecurityPage initialTab="history" />} />
+          <Route path="/network-security/admin" element={<NetworkSecurityPage initialTab="admin" />} />
           <Route path="*" element={<HomePage onSelectResource={setSelectedResource} />} />
         </Routes>
       </main>
