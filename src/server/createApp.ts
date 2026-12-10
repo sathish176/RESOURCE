@@ -59,11 +59,13 @@ import {
   updateAdminConfig,
 } from './networkDiagnostics.ts';
 import {
+  flushRemoteKvWrites,
   hasRemoteKv,
   hdelRemoteField,
-  hgetAllRemoteJson,
+  hgetAllRemoteJsonWithStatus,
   hsetRemoteField,
-  loadRemoteJson,
+  isServerlessRuntime,
+  loadRemoteJsonWithStatus,
   resolveDataDir,
   saveRemoteJsonNow,
   scheduleRemoteJsonSave,
@@ -138,11 +140,15 @@ const STATE_FILE = path.join(DATA_DIR, 'campus-state.json');
 const DEFAULT_ANNOUNCEMENT =
   'Exclusively for PSG Institute of Technology and Applied Research (@psgitech.ac.in) · Announcement: Online Payment is Coming Soon! · Cash on Campus Handover & Mutual Deal · Direct Phone & WhatsApp Contact.';
 
-// Ephemeral in-memory fallback only if SESSION_SECRET env var is unset
+// Shared HMAC secret across Vercel serverless instances (falls back deterministically to server KV token hash when SESSION_SECRET is unset)
 const gSecretHolder = globalThis as typeof globalThis & { __resourceSessionHmacSecret?: string };
 function getSessionSecret(): string {
   const configured = (process.env.SESSION_SECRET || '').trim();
   if (configured) return configured;
+  const kvToken = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  if (kvToken) {
+    return crypto.createHmac('sha256', 're-source-session-hmac-v2').update(kvToken).digest('hex');
+  }
   if (!gSecretHolder.__resourceSessionHmacSecret) {
     gSecretHolder.__resourceSessionHmacSecret = crypto.randomBytes(32).toString('hex');
   }
@@ -378,6 +384,10 @@ function sanitizeParsedState(parsed: Partial<CampusState>): { state: CampusState
 
 function loadStateFromDisk(): CampusState {
   const base = createDefaultState();
+  // Never rely on /tmp or local files on Vercel/serverless instances
+  if (isServerlessRuntime()) {
+    return base;
+  }
   try {
     if (fs.existsSync(STATE_FILE)) {
       const raw = fs.readFileSync(STATE_FILE, 'utf-8');
@@ -438,30 +448,36 @@ function mergeRegisteredAccounts(lists: Array<RegisteredAccount[] | null | undef
   return Array.from(byEmail.values());
 }
 
-export async function syncCampusStateFromKv(force = false): Promise<void> {
-  if (!hasRemoteKv()) return;
+export async function syncCampusStateFromKv(force = false): Promise<boolean> {
+  if (!hasRemoteKv()) return true;
   const now = Date.now();
-  if (!force && lastCampusKvSyncAt > 0 && now - lastCampusKvSyncAt < 1200) return;
+  if (!force && lastCampusKvSyncAt > 0 && now - lastCampusKvSyncAt < 1200) return true;
 
-  const [remote, remoteAccountsList, remoteAccountsHash] = await Promise.all([
-    loadRemoteJson<Partial<CampusState>>(CAMPUS_KV_KEY),
-    loadRemoteJson<RegisteredAccount[]>(ACCOUNTS_KV_KEY),
-    hgetAllRemoteJson<RegisteredAccount>(ACCOUNTS_HASH_KEY),
+  const [remoteRes, accountsRes, hashRes] = await Promise.all([
+    loadRemoteJsonWithStatus<Partial<CampusState>>(CAMPUS_KV_KEY),
+    loadRemoteJsonWithStatus<RegisteredAccount[]>(ACCOUNTS_KV_KEY),
+    hgetAllRemoteJsonWithStatus<RegisteredAccount>(ACCOUNTS_HASH_KEY),
   ]);
-  lastCampusKvSyncAt = Date.now();
 
-  const hashValues = remoteAccountsHash ? Object.values(remoteAccountsHash) : [];
+  const anyKvOk = remoteRes.ok || accountsRes.ok || hashRes.ok;
+  if (!anyKvOk) {
+    return false;
+  }
+
+  lastCampusKvSyncAt = Date.now();
+  const remote = remoteRes.value;
+  const remoteAccountsList = accountsRes.value;
+  const hashValues = hashRes.value ? Object.values(hashRes.value) : [];
+
   if (remote && typeof remote === 'object') {
     const nextState = sanitizeParsedState(remote).state;
-    // Merge accounts from the permanent hash & backup list so concurrent registrations are never lost
+    // Merge accounts strictly from KV sources so serverless memory/local files are never authoritative
     const mergedAccounts = mergeRegisteredAccounts([
       nextState.registeredAccounts,
       remoteAccountsList,
       hashValues,
     ]);
-    if (mergedAccounts.length > 0) {
-      nextState.registeredAccounts = mergedAccounts;
-    }
+    nextState.registeredAccounts = mergedAccounts;
     // Keep non-revoked active sessions from both remote and current instance
     const revokedSet = new Set(nextState.revokedTokens.map((r) => r.tokenHash));
     for (const h of revokedTokenHashes) revokedSet.add(h);
@@ -475,16 +491,14 @@ export async function syncCampusStateFromKv(force = false): Promise<void> {
     }
     nextState.sessions = Array.from(sessionByHash.values());
     campusState = nextState;
-  } else if (hashValues.length > 0 || (Array.isArray(remoteAccountsList) && remoteAccountsList.length > 0)) {
-    campusState.registeredAccounts = mergeRegisteredAccounts([
-      campusState.registeredAccounts,
-      remoteAccountsList,
-      hashValues,
-    ]);
+  } else if (accountsRes.ok || hashRes.ok) {
+    campusState.registeredAccounts = mergeRegisteredAccounts([remoteAccountsList, hashValues]);
   }
+  return true;
 }
 
 function writeStateToDisk() {
+  if (isServerlessRuntime()) return;
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const tmpFile = `${STATE_FILE}.tmp`;
@@ -512,6 +526,7 @@ async function persistStateNow(accountToSync?: RegisteredAccount): Promise<boole
     saveRemoteJsonNow(ACCOUNTS_KV_KEY, campusState.registeredAccounts),
     saveRemoteJsonNow(CAMPUS_KV_KEY, campusState),
   ]);
+  await flushRemoteKvWrites();
   return Boolean(hashOk && accountsOk && stateOk);
 }
 
@@ -1178,11 +1193,24 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
   app.use(express.json({ limit: '16mb' }));
 
   // Sync optional external KV/Redis state across serverless invocations
+  const forcedAuthSyncRoutes = new Set([
+    '/auth/session',
+    '/auth/register',
+    '/auth/login',
+    '/auth/logout',
+    '/auth/request-reset',
+    '/auth/reset-password',
+    '/auth/update-account',
+  ]);
   app.use('/api', async (req, _res, next) => {
     try {
       if (hasRemoteKv()) {
-        const isAuthPath = req.path.startsWith('/auth/');
-        await Promise.all([syncCampusStateFromKv(isAuthPath), syncDiagnosticsFromKv()]);
+        if (forcedAuthSyncRoutes.has(req.path)) {
+          // These routes explicitly await syncCampusStateFromKv(true) directly before reading accounts
+          await syncDiagnosticsFromKv();
+        } else {
+          await Promise.all([syncCampusStateFromKv(false), syncDiagnosticsFromKv()]);
+        }
       }
       next();
     } catch (err) {
@@ -1221,11 +1249,15 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     });
   }
 
-  // --- Public Aggregate Metrics (No PII) ---
-  app.get('/api/health', (_req, res) => {
+  // --- Public Aggregate Metrics & Health Status (No PII) ---
+  app.get('/api/health', async (_req, res) => {
+    if (hasRemoteKv()) {
+      await syncCampusStateFromKv();
+    }
     const metrics = getPublicMetrics();
     res.json({
       ok: true,
+      storage: hasRemoteKv() ? 'connected' : 'not connected',
       members: metrics.activeLoggedInUsers,
       registered: metrics.totalRegisteredUsers,
       creators: ALL_CREATORS.length,
@@ -1236,17 +1268,25 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     if (hasRemoteKv()) {
       await syncCampusStateFromKv();
     }
-    res.json({ ok: true, metrics: getPublicMetrics() });
+    res.json({
+      ok: true,
+      storage: hasRemoteKv() ? 'connected' : 'not connected',
+      metrics: getPublicMetrics(),
+    });
   });
 
   // --- Session & Auth Routes ---
   app.get('/api/auth/session', async (req: AuthedRequest, res) => {
     try {
-      if (hasRemoteKv()) {
-        await syncCampusStateFromKv(true);
-      }
+      const kvSynced = hasRemoteKv() ? await syncCampusStateFromKv(true) : true;
       const resolved = resolveAuthSession(req);
       if (!resolved) {
+        if (hasRemoteKv() && !kvSynced) {
+          return res.status(503).json({
+            ok: false,
+            error: 'Database temporarily unreachable. Please retry.',
+          });
+        }
         clearSessionCookie(req, res);
         return res.json({
           ok: true,
@@ -1298,7 +1338,13 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
 
   app.post('/api/auth/register', async (req, res) => {
     try {
-      await syncCampusStateFromKv(true);
+      const kvSynced = await syncCampusStateFromKv(true);
+      if (hasRemoteKv() && !kvSynced) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Database temporarily unreachable. Please try again in a moment.',
+        });
+      }
       const form = req.body || {};
       const email = String(form.email || '');
       if (!isPsgCollegeEmail(email)) {
@@ -1397,6 +1443,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       upsertVisitLog(sessionUser);
 
       const savedOk = await persistStateNow(newAcc);
+      await flushRemoteKvWrites();
       if (hasRemoteKv() && !savedOk) {
         campusState.registeredAccounts = campusState.registeredAccounts.filter(
           (acc) => acc.email.toLowerCase() !== cleanEmail
@@ -1425,7 +1472,13 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
 
   app.post('/api/auth/login', async (req, res) => {
     try {
-      await syncCampusStateFromKv(true);
+      const kvSynced = await syncCampusStateFromKv(true);
+      if (hasRemoteKv() && !kvSynced) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Database temporarily unreachable. Please try again in a moment.',
+        });
+      }
       const email = String(req.body?.email || '');
       const password = String(req.body?.password || '');
       const deviceLabel = extractDeviceLabel(req);
@@ -1625,7 +1678,13 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
 
   app.post('/api/auth/request-reset', async (req, res) => {
     try {
-      await syncCampusStateFromKv(true);
+      const kvSynced = await syncCampusStateFromKv(true);
+      if (hasRemoteKv() && !kvSynced) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Database temporarily unreachable. Please try again in a moment.',
+        });
+      }
       const email = String(req.body?.email || '');
       if (!isPsgCollegeEmail(email)) {
         return res.status(400).json({
@@ -1660,6 +1719,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         deviceLabel: extractDeviceLabel(req),
       });
       await persistStateNow();
+      await flushRemoteKvWrites();
       console.info(`[RE:SOURCE Auth] Password reset requested for ${cleanEmail} (6-digit code logged for Main Creator verification).`);
       return res.json({
         ok: true,
@@ -1673,7 +1733,13 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
 
   app.post('/api/auth/reset-password', async (req, res) => {
     try {
-      await syncCampusStateFromKv(true);
+      const kvSynced = await syncCampusStateFromKv(true);
+      if (hasRemoteKv() && !kvSynced) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Database temporarily unreachable. Please try again in a moment.',
+        });
+      }
       const email = String(req.body?.email || '');
       const code = String(req.body?.code || '').trim();
       const newPassword = String(req.body?.newPassword || '');
@@ -1709,8 +1775,9 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         return res.status(404).json({ ok: false, error: 'Account not found.' });
       }
 
+      const prevAcc = campusState.registeredAccounts[idx];
       const updatedAcc: RegisteredAccount = {
-        ...campusState.registeredAccounts[idx],
+        ...prevAcc,
         passwordHash: hashPassword(newPassword),
       };
       campusState.registeredAccounts[idx] = updatedAcc;
@@ -1726,7 +1793,15 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         ip: extractClientIp(req),
         deviceLabel: extractDeviceLabel(req),
       });
-      await persistStateNow(updatedAcc);
+      const savedOk = await persistStateNow(updatedAcc);
+      await flushRemoteKvWrites();
+      if (hasRemoteKv() && !savedOk) {
+        campusState.registeredAccounts[idx] = prevAcc;
+        return res.status(503).json({
+          ok: false,
+          error: 'Could not save updated password to database. Please try again in a moment.',
+        });
+      }
       broadcastUpdate('metrics');
       return res.json({ ok: true });
     } catch (err) {
@@ -1804,7 +1879,14 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       deviceLabel: extractDeviceLabel(req),
     });
 
-    await persistStateNow(updatedAcc);
+    const savedOk = await persistStateNow(updatedAcc);
+    await flushRemoteKvWrites();
+    if (hasRemoteKv() && updates.password && !savedOk) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Could not save updated password to database. Please try again in a moment.',
+      });
+    }
     broadcastUpdate('account');
     return res.json({
       ok: true,

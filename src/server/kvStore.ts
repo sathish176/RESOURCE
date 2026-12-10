@@ -47,9 +47,9 @@ export function resolveDataDir(): string {
 const pendingWrites = new Map<string, Promise<void>>();
 const latestSeq = new Map<string, number>();
 
-export async function loadRemoteJson<T>(key: string): Promise<T | null> {
+export async function loadRemoteJsonWithStatus<T>(key: string): Promise<{ ok: boolean; value: T | null }> {
   const cfg = getKvConfig();
-  if (!cfg) return null;
+  if (!cfg) return { ok: false, value: null };
 
   try {
     const res = await fetch(`${cfg.url}/get/${encodeURIComponent(key)}`, {
@@ -60,20 +60,25 @@ export async function loadRemoteJson<T>(key: string): Promise<T | null> {
       },
       signal: AbortSignal.timeout(4000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { ok: false, value: null };
     const data = (await res.json()) as { result?: unknown };
-    if (data.result === null || data.result === undefined) return null;
+    if (data.result === null || data.result === undefined) return { ok: true, value: null };
     if (typeof data.result === 'string') {
-      return JSON.parse(data.result) as T;
+      return { ok: true, value: JSON.parse(data.result) as T };
     }
     if (typeof data.result === 'object') {
-      return data.result as T;
+      return { ok: true, value: data.result as T };
     }
-    return null;
+    return { ok: true, value: null };
   } catch (err) {
     console.warn(`[RE:SOURCE KV] Failed to load remote key "${key}":`, err instanceof Error ? err.message : err);
-    return null;
+    return { ok: false, value: null };
   }
+}
+
+export async function loadRemoteJson<T>(key: string): Promise<T | null> {
+  const res = await loadRemoteJsonWithStatus<T>(key);
+  return res.value;
 }
 
 export async function saveRemoteJsonNow(key: string, value: unknown): Promise<boolean> {
@@ -164,9 +169,11 @@ export async function hdelRemoteField(hashKey: string, field: string): Promise<b
   }
 }
 
-export async function hgetAllRemoteJson<T>(hashKey: string): Promise<Record<string, T> | null> {
+export async function hgetAllRemoteJsonWithStatus<T>(
+  hashKey: string
+): Promise<{ ok: boolean; value: Record<string, T> | null }> {
   const cfg = getKvConfig();
-  if (!cfg) return null;
+  if (!cfg) return { ok: false, value: null };
 
   try {
     const res = await fetch(cfg.url, {
@@ -179,9 +186,9 @@ export async function hgetAllRemoteJson<T>(hashKey: string): Promise<Record<stri
       body: JSON.stringify(['HGETALL', hashKey]),
       signal: AbortSignal.timeout(4000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { ok: false, value: null };
     const data = (await res.json()) as { result?: unknown };
-    if (!data.result) return null;
+    if (!data.result) return { ok: true, value: {} };
 
     const out: Record<string, T> = {};
     if (Array.isArray(data.result)) {
@@ -195,7 +202,7 @@ export async function hgetAllRemoteJson<T>(hashKey: string): Promise<Record<stri
           // Ignore malformed field JSON
         }
       }
-      return out;
+      return { ok: true, value: out };
     }
     if (typeof data.result === 'object') {
       for (const [k, rawVal] of Object.entries(data.result as Record<string, unknown>)) {
@@ -206,13 +213,18 @@ export async function hgetAllRemoteJson<T>(hashKey: string): Promise<Record<stri
           // Ignore malformed field JSON
         }
       }
-      return out;
+      return { ok: true, value: out };
     }
-    return null;
+    return { ok: true, value: {} };
   } catch (err) {
     console.warn(`[RE:SOURCE KV] HGETALL error for "${hashKey}":`, err instanceof Error ? err.message : err);
-    return null;
+    return { ok: false, value: null };
   }
+}
+
+export async function hgetAllRemoteJson<T>(hashKey: string): Promise<Record<string, T> | null> {
+  const res = await hgetAllRemoteJsonWithStatus<T>(hashKey);
+  return res.value;
 }
 
 export function scheduleRemoteJsonSave(key: string, value: unknown): void {

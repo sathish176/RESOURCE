@@ -297,6 +297,7 @@ interface AppContextValue {
   markNotificationsRead: () => void;
   loggedInMembersCount: number;
   totalRegisteredUsers: number;
+  storageStatus: 'connected' | 'not connected' | null;
   registerAccount: (form: RegisterInput) => Promise<{ ok: boolean; error?: string; alreadyExists?: boolean }>;
   loginWithPassword: (email: string, password: string) => Promise<{ ok: boolean; error?: string; notRegistered?: boolean }>;
   requestPasswordReset: (email: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
@@ -332,6 +333,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [user, setUser] = useState<StudentUser | null>(null);
   const [sessionChecked, setSessionChecked] = useState(false);
+  const [storageStatus, setStorageStatus] = useState<'connected' | 'not connected' | null>(null);
 
   const [publicMetrics, setPublicMetrics] = useState<PublicMetrics>({
     totalRegisteredUsers: 0,
@@ -531,30 +533,49 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     const initSession = async () => {
       try {
+        const healthPromise = fetch('/api/health')
+          .then((res) => readJsonSafe<{ ok?: boolean; storage?: 'connected' | 'not connected' }>(res))
+          .then((hData) => {
+            if (active && (hData?.storage === 'connected' || hData?.storage === 'not connected')) {
+              setStorageStatus(hData.storage);
+            }
+          })
+          .catch(() => {});
+
         const storedToken = loadStoredAuthToken();
         if (!storedToken) {
           authTokenRef.current = null;
           setUser(null);
           try {
             const res = await fetch('/api/public-metrics');
-            const mData = await readJsonSafe<{ ok?: boolean; metrics?: PublicMetrics }>(res);
-            if (active && mData?.ok && mData?.metrics) {
-              setPublicMetrics(mData.metrics);
+            const mData = await readJsonSafe<{
+              ok?: boolean;
+              storage?: 'connected' | 'not connected';
+              metrics?: PublicMetrics;
+            }>(res);
+            if (active && mData?.ok) {
+              if (mData.metrics) setPublicMetrics(mData.metrics);
+              if (mData.storage === 'connected' || mData.storage === 'not connected') {
+                setStorageStatus(mData.storage);
+              }
             }
           } catch {
             // Ignore public metrics network error
           }
+          await healthPromise;
           return;
         }
 
         authTokenRef.current = storedToken;
-        const { data } = await fetchJsonWithRetry<{
+        const { res: sessRes, data } = await fetchJsonWithRetry<{
+          ok?: boolean;
           metrics?: PublicMetrics;
           authenticated?: boolean;
           user?: StudentUser | null;
           token?: string | null;
           state?: ScopedServerState;
         }>('/api/auth/session', {}, 2);
+        await healthPromise;
         if (!active) return;
         if (data?.metrics) setPublicMetrics(data.metrics);
         if (data?.authenticated && data?.user) {
@@ -564,7 +585,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
           setUser(data.user);
           if (data.state) applyServerState(data.state);
-        } else if (data) {
+        } else if (sessRes?.ok && data?.ok && !data.authenticated) {
           clearAuthLocal(true);
         }
       } catch {
@@ -588,8 +609,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const pollPublicMetrics = async () => {
         try {
           const res = await fetch('/api/public-metrics');
-          const data = await readJsonSafe<{ ok?: boolean; metrics?: PublicMetrics }>(res);
-          if (data?.ok && data?.metrics) setPublicMetrics(data.metrics);
+          const data = await readJsonSafe<{
+            ok?: boolean;
+            storage?: 'connected' | 'not connected';
+            metrics?: PublicMetrics;
+          }>(res);
+          if (data?.ok) {
+            if (data.metrics) setPublicMetrics(data.metrics);
+            if (data.storage === 'connected' || data.storage === 'not connected') {
+              setStorageStatus(data.storage);
+            }
+          }
         } catch {
           // Ignore transient network errors
         }
@@ -1946,6 +1976,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         markNotificationsRead,
         loggedInMembersCount: publicMetrics.onlineNowUsers ?? publicMetrics.activeLoggedInUsers,
         totalRegisteredUsers: publicMetrics.totalRegisteredUsers,
+        storageStatus,
         registerAccount,
         loginWithPassword,
         requestPasswordReset,

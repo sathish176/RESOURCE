@@ -619,8 +619,14 @@ export function Navbar() {
 }
 
 export function AuthFormCard({ onClose }: { onClose?: () => void }) {
-  const { registerAccount, loginWithPassword, requestPasswordReset, resetPasswordWithCode, totalRegisteredUsers } =
-    useApp();
+  const {
+    registerAccount,
+    loginWithPassword,
+    requestPasswordReset,
+    resetPasswordWithCode,
+    totalRegisteredUsers,
+    storageStatus,
+  } = useApp();
 
   const [mode, setMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [errorMsg, setErrorMsg] = useState('');
@@ -897,6 +903,15 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
         {/* REGISTER / SET PASSWORD MODE */}
         {mode === 'register' && (
           <>
+            {storageStatus === 'not connected' && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-amber-500/15 border border-amber-400/40 text-xs text-amber-200 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                <span className="font-semibold">Database not connected. Accounts will not be saved.</span>
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
                 <label className="text-[11px] font-semibold text-slate-300 block mb-1">Full Name</label>
