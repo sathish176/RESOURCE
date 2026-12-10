@@ -36,6 +36,8 @@ export default function DashboardPage({
 }) {
   const {
     user,
+    isMainCreator,
+    publicMetrics,
     leaderboard,
     resources,
     wishlist,
@@ -45,7 +47,9 @@ export default function DashboardPage({
     respondNegotiation,
     updateResourceStatus,
     deleteResource,
-    updateTransactionStatus,
+    confirmHandover,
+    rejectHandover,
+    confirmReturn,
     chargeDamageFine,
     updateAccountDetails,
     notifications,
@@ -55,6 +59,24 @@ export default function DashboardPage({
     setAuthModalOpen,
     showToast,
   } = useApp();
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const formatCountdown = (ms: number) => {
+    const totalMinutes = Math.max(1, Math.floor(Math.abs(ms) / 60000));
+    const hrs = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    if (hrs >= 24) {
+      const days = Math.floor(hrs / 24);
+      const remHrs = hrs % 24;
+      return `${days}d ${remHrs}h`;
+    }
+    return hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+  };
 
   const [params] = useSearchParams();
   const [editingProfile, setEditingProfile] = useState(params.get('edit') === '1');
@@ -303,6 +325,46 @@ export default function DashboardPage({
         </span>
       </section>
 
+      {/* Live Campus Pulse (Online Now · Total Registered · Signed In Today) */}
+      <section className="glass-card rounded-3xl p-5 border border-teal-400/25 space-y-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-center">
+          <div className="p-3 rounded-2xl bg-[#0A081C] border border-white/10">
+            <p className="text-2xl font-black text-teal-300 font-mono-num">
+              {publicMetrics.onlineNowUsers ?? publicMetrics.activeLoggedInUsers}
+            </p>
+            <p className="text-xs font-semibold text-white mt-0.5">Online Now</p>
+            <p className="text-[10px] text-slate-400">Active within 90s (unique users)</p>
+          </div>
+          <div className="p-3 rounded-2xl bg-[#0A081C] border border-white/10">
+            <p className="text-2xl font-black text-purple-300 font-mono-num">
+              {publicMetrics.totalRegisteredUsers}
+            </p>
+            <p className="text-xs font-semibold text-white mt-0.5">Total Registered Users</p>
+            <p className="text-[10px] text-slate-400">@psgitech.ac.in members</p>
+          </div>
+          <div className="p-3 rounded-2xl bg-[#0A081C] border border-white/10">
+            <p className="text-2xl font-black text-cyan-300 font-mono-num">
+              {publicMetrics.signedInTodayUsers ?? 0}
+            </p>
+            <p className="text-xs font-semibold text-white mt-0.5">Signed In Today</p>
+            <p className="text-[10px] text-slate-400">Refreshes every 10s</p>
+          </div>
+        </div>
+        {isMainCreator && publicMetrics.onlineUsers && publicMetrics.onlineUsers.length > 0 && (
+          <div className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-amber-300 font-bold">Main Creator · Who&apos;s Online:</span>
+            {publicMetrics.onlineUsers.map((u) => (
+              <span
+                key={u.email}
+                className="px-2.5 py-0.5 rounded-full bg-teal-500/15 border border-teal-400/35 text-teal-200 font-medium"
+              >
+                {u.name} ({u.department})
+              </span>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Buying & Selling History for Every User */}
       <section className="glass-card-strong rounded-3xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -368,8 +430,40 @@ export default function DashboardPage({
                         <p className="text-slate-400 mt-0.5">
                           {tx.type === 'Rent' ? 'Owner' : 'Seller'}:{' '}
                           <strong className="text-slate-200">{tx.sellerName || tx.counterpartName}</strong> ({tx.fromDept}) · {tx.date}
-                          {tx.type === 'Rent' && tx.returnDate ? ` · Return by: ${tx.returnDate}` : ''}
+                          {tx.type === 'Rent' && tx.rentalDays ? ` · ${tx.rentalDays} Day(s)` : ''}
                         </p>
+                        {tx.type === 'Rent' && tx.handoverStatus === 'Rented' && tx.rentalDueAtMs && (
+                          <div className="mt-1.5">
+                            {(() => {
+                              const rem = tx.rentalDueAtMs - nowMs;
+                              const isOverdue = rem <= 0;
+                              const isUrgent = !isOverdue && rem <= 24 * 60 * 60 * 1000;
+                              const dueFormatted = new Date(tx.rentalDueAtMs).toLocaleString('en-IN', {
+                                dateStyle: 'medium',
+                                timeStyle: 'short',
+                              });
+                              return (
+                                <span
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-mono-num font-bold ${
+                                    isOverdue
+                                      ? 'bg-rose-500/20 border-rose-400/45 text-rose-200'
+                                      : isUrgent
+                                      ? 'bg-amber-500/20 border-amber-400/45 text-amber-200'
+                                      : 'bg-cyan-500/15 border-cyan-400/35 text-cyan-200'
+                                  }`}
+                                >
+                                  Due: {dueFormatted} ·{' '}
+                                  {isOverdue ? `OVERDUE by ${formatCountdown(rem)}` : `${formatCountdown(rem)} left`}
+                                </span>
+                              );
+                            })()}
+                          </div>
+                        )}
+                        {tx.type === 'Rent' && tx.handoverStatus === 'Pending Handover' && (
+                          <p className="text-[11px] text-amber-300 mt-1">
+                            Reserved / Pending handover ({tx.rentalDays || 7} day(s) starts when seller confirms handover).
+                          </p>
+                        )}
                         {tx.note && (
                           <p className="text-[11px] text-amber-200/90 mt-0.5">
                             Mutual Terms: &ldquo;{tx.note}&rdquo;
@@ -388,7 +482,9 @@ export default function DashboardPage({
                         <span className="text-sm font-black text-teal-300">
                           {tx.amount > 0 ? `₹${tx.amount.toLocaleString('en-IN')}` : 'FREE'}
                         </span>
-                        <p className="text-[11px] text-amber-200 font-sans mt-0.5">{tx.status}</p>
+                        <p className="text-[11px] text-amber-200 font-sans mt-0.5">
+                          {tx.handoverStatus === 'Pending Handover' ? 'Reserved / Pending handover' : tx.status}
+                        </p>
                       </div>
                     </div>
 
@@ -515,92 +611,139 @@ export default function DashboardPage({
                       Buyer Orders &amp; Handover Requests ({sellingHistory.length})
                     </p>
                     <div className="grid md:grid-cols-2 gap-3">
-                      {sellingHistory.map((tx) => (
-                        <div key={tx.id} className="p-4 rounded-2xl bg-[#0A081C] border border-teal-500/25 space-y-2 text-xs">
-                          <div className="flex justify-between gap-2">
-                            <div>
-                              <p className="font-bold text-white text-sm">{tx.resourceName}</p>
-                              <p className="text-slate-400 mt-0.5">
-                                Buyer: <strong className="text-slate-200">{tx.buyerName || 'PSG iTech Student'}</strong> ({tx.toDept}) · {tx.date}
-                                {tx.type === 'Rent' && tx.returnDate ? ` · Return by: ${tx.returnDate}` : ''}
-                              </p>
-                              {tx.buyerEmail && <p className="text-[11px] text-purple-300">{tx.buyerEmail}</p>}
-                              {tx.note && (
-                                <p className="text-[11px] text-amber-200/90 mt-0.5">
-                                  Mutual Terms: &ldquo;{tx.note}&rdquo;
+                      {sellingHistory.map((tx) => {
+                        const isSellerForTx =
+                          tx.sellerId === user.id ||
+                          (Boolean(tx.sellerEmail) && tx.sellerEmail!.toLowerCase() === user.email.toLowerCase());
+                        const isPendingHandover =
+                          (tx.type === 'Purchase' || tx.type === 'Rent') && tx.handoverStatus === 'Pending Handover';
+                        const isActiveRented =
+                          tx.type === 'Rent' &&
+                          (tx.handoverStatus === 'Rented' ||
+                            (!tx.handoverStatus && tx.borrowStatus !== 'Returned'));
+                        const isBorrowActive = tx.type === 'Borrow' && tx.borrowStatus !== 'Returned';
+
+                        return (
+                          <div key={tx.id} className="p-4 rounded-2xl bg-[#0A081C] border border-teal-500/25 space-y-2 text-xs">
+                            <div className="flex justify-between gap-2">
+                              <div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="font-bold text-white text-sm">{tx.resourceName}</p>
+                                  <span
+                                    className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                                      isPendingHandover
+                                        ? 'bg-amber-500/25 text-amber-200 border border-amber-400/40'
+                                        : tx.handoverStatus === 'Rented'
+                                        ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/40'
+                                        : tx.handoverStatus === 'Completed'
+                                        ? 'bg-rose-500/25 text-rose-200'
+                                        : tx.handoverStatus === 'Cancelled'
+                                        ? 'bg-slate-600/40 text-slate-300'
+                                        : 'bg-teal-500/20 text-teal-200'
+                                    }`}
+                                  >
+                                    {isPendingHandover
+                                      ? 'Reserved / Pending handover'
+                                      : tx.handoverStatus || tx.status}
+                                  </span>
+                                </div>
+                                <p className="text-slate-400 mt-0.5">
+                                  Buyer: <strong className="text-slate-200">{tx.buyerName || 'PSG iTech Student'}</strong> ({tx.toDept}) · {tx.date}
+                                  {tx.type === 'Rent' && tx.rentalDays ? ` · ${tx.rentalDays} Day(s)` : ''}
+                                  {tx.type === 'Rent' && tx.rentalDueAtMs
+                                    ? ` · Due: ${new Date(tx.rentalDueAtMs).toLocaleString('en-IN', {
+                                        dateStyle: 'medium',
+                                        timeStyle: 'short',
+                                      })}`
+                                    : tx.type === 'Rent' && tx.returnDate
+                                    ? ` · Est. Return: ${tx.returnDate}`
+                                    : ''}
                                 </p>
+                                {tx.buyerEmail && <p className="text-[11px] text-purple-300">{tx.buyerEmail}</p>}
+                                {tx.note && (
+                                  <p className="text-[11px] text-amber-200/90 mt-0.5">
+                                    Mutual Terms: &ldquo;{tx.note}&rdquo;
+                                  </p>
+                                )}
+                                {tx.paymentMethod && (
+                                  <p className="text-[11px] text-teal-300 mt-0.5 font-mono-num">
+                                    {tx.paymentMethod} {tx.paymentReference ? `(${tx.paymentReference})` : ''}
+                                    {tx.paymentStatus ? ` · [${tx.paymentStatus}]` : ''}
+                                    {tx.settlementStatus ? ` · Settlement: ${tx.settlementStatus}` : ''}
+                                  </p>
+                                )}
+                              </div>
+                              <span className="font-mono-num font-black text-teal-300 shrink-0">
+                                {tx.amount > 0 ? `₹${tx.amount}` : 'FREE'}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap gap-2 pt-1">
+                              {tx.buyerPhone && (
+                                <a
+                                  href={`tel:${tx.buyerPhone.replace(/\s+/g, '')}`}
+                                  className="px-3 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/35 text-purple-100 font-mono-num flex items-center gap-1"
+                                >
+                                  <Phone className="w-3 h-3" /> Call Buyer: {tx.buyerPhone}
+                                </a>
                               )}
-                               {tx.paymentMethod && (
-                                <p className="text-[11px] text-teal-300 mt-0.5 font-mono-num">
-                                  {tx.paymentMethod} {tx.paymentReference ? `(${tx.paymentReference})` : ''}
-                                  {tx.paymentStatus ? ` · [${tx.paymentStatus}]` : ''}
-                                  {tx.settlementStatus ? ` · Settlement: ${tx.settlementStatus}` : ''}
-                                </p>
+                              {(tx.buyerWhatsapp || tx.buyerPhone) && (
+                                <a
+                                  href={formatWhatsAppLink(
+                                    tx.buyerWhatsapp || tx.buyerPhone,
+                                    `Hi ${tx.buyerName || 'Student'}, regarding your RE:SOURCE order for "${tx.resourceName}".`
+                                  )}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 font-mono-num flex items-center gap-1"
+                                >
+                                  <MessageCircle className="w-3 h-3" /> WhatsApp Buyer
+                                </a>
+                              )}
+                              {(tx.type === 'Rent' || tx.type === 'Borrow') && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setMediationTxId(tx.id);
+                                    setMediationOpen(true);
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 font-bold flex items-center gap-1"
+                                >
+                                  <Scale className="w-3 h-3" /> Mediation Hub
+                                </button>
+                              )}
+
+                              {isSellerForTx && isPendingHandover && (
+                                <div className="flex flex-wrap gap-2 ml-auto">
+                                  <button
+                                    type="button"
+                                    onClick={() => void confirmHandover(tx.id)}
+                                    className="px-3 py-1.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold"
+                                  >
+                                    {tx.type === 'Purchase'
+                                      ? 'Confirm handover & mark as Sold'
+                                      : 'Confirm Handover (Start Rental)'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void rejectHandover(tx.id)}
+                                    className="px-3 py-1.5 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-rose-200 font-bold"
+                                  >
+                                    Reject / Cancel
+                                  </button>
+                                </div>
+                              )}
+
+                              {isSellerForTx && !isPendingHandover && (isActiveRented || isBorrowActive) && (
+                                <button
+                                  type="button"
+                                  onClick={() => void confirmReturn(tx.id)}
+                                  className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold ml-auto"
+                                >
+                                  Confirm return
+                                </button>
                               )}
                             </div>
-                            <span className="font-mono-num font-black text-teal-300">
-                              {tx.amount > 0 ? `₹${tx.amount}` : 'FREE'}
-                            </span>
-                          </div>
-
-                          <div className="flex flex-wrap gap-2 pt-1">
-                            {tx.buyerPhone && (
-                              <a
-                                href={`tel:${tx.buyerPhone.replace(/\s+/g, '')}`}
-                                className="px-3 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/35 text-purple-100 font-mono-num flex items-center gap-1"
-                              >
-                                <Phone className="w-3 h-3" /> Call Buyer: {tx.buyerPhone}
-                              </a>
-                            )}
-                            {(tx.buyerWhatsapp || tx.buyerPhone) && (
-                              <a
-                                href={formatWhatsAppLink(
-                                  tx.buyerWhatsapp || tx.buyerPhone,
-                                  `Hi ${tx.buyerName || 'Student'}, regarding your RE:SOURCE order for "${tx.resourceName}".`
-                                )}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 font-mono-num flex items-center gap-1"
-                              >
-                                <MessageCircle className="w-3 h-3" /> WhatsApp Buyer
-                              </a>
-                            )}
-                            {(tx.type === 'Rent' || tx.type === 'Borrow') && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setMediationTxId(tx.id);
-                                  setMediationOpen(true);
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 font-bold flex items-center gap-1"
-                              >
-                                <Scale className="w-3 h-3" /> Mediation Hub
-                              </button>
-                            )}
-                            {tx.type === 'Rent' ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void updateResourceStatus(tx.resourceId, 'Available');
-                                  void updateTransactionStatus(tx.id, 'Returned Clean to Owner', 'Returned');
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 font-bold ml-auto"
-                              >
-                                Returned Clean
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void updateResourceStatus(tx.resourceId, 'Sold');
-                                  void updateTransactionStatus(tx.id, 'Sold & Handed Over');
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold ml-auto"
-                              >
-                                Mark Sold
-                              </button>
-                            )}
-                          </div>
 
                           {tx.aiReturnCheck && (
                             <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-400/30 text-[11px] text-cyan-100">
@@ -670,8 +813,9 @@ export default function DashboardPage({
                               )}
                             </div>
                           )}
-                        </div>
-                      ))}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -688,8 +832,18 @@ export default function DashboardPage({
                             <p className="font-bold text-white text-sm">{up.name}</p>
                             <p className="text-slate-400 font-mono-num mt-0.5">
                               {up.action} · {up.price === 0 ? 'FREE' : `₹${up.price}`} ·{' '}
-                              <span className={up.status === 'Sold' ? 'text-rose-400 font-bold' : 'text-teal-300'}>
-                                {up.status}
+                              <span
+                                className={
+                                  up.status === 'Sold'
+                                    ? 'text-rose-400 font-bold'
+                                    : up.status === 'Reserved'
+                                    ? 'text-amber-300 font-bold'
+                                    : up.status === 'Rented'
+                                    ? 'text-cyan-300 font-bold'
+                                    : 'text-teal-300'
+                                }
+                              >
+                                {up.status === 'Reserved' ? 'Reserved / Pending handover' : up.status}
                               </span>
                             </p>
                           </div>
@@ -700,17 +854,23 @@ export default function DashboardPage({
                             >
                               <Pencil className="w-3 h-3" /> Edit
                             </Link>
-                            <button
-                              type="button"
-                              onClick={() => void updateResourceStatus(up.id, up.status === 'Sold' ? 'Available' : 'Sold')}
-                              className={`px-3 py-1.5 rounded-lg font-bold ${
-                                up.status === 'Sold'
-                                  ? 'bg-amber-500/20 text-amber-200'
-                                  : 'bg-rose-500/20 text-rose-200'
-                              }`}
-                            >
-                              {up.status === 'Sold' ? 'Relist' : 'Mark Sold'}
-                            </button>
+                            {up.status === 'Reserved' || up.status === 'Rented' ? (
+                              <span className="px-2.5 py-1.5 rounded-lg bg-white/5 text-slate-300 font-semibold">
+                                Use Order Controls Above
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void updateResourceStatus(up.id, up.status === 'Sold' ? 'Available' : 'Sold')}
+                                className={`px-3 py-1.5 rounded-lg font-bold ${
+                                  up.status === 'Sold'
+                                    ? 'bg-amber-500/20 text-amber-200'
+                                    : 'bg-rose-500/20 text-rose-200'
+                                }`}
+                              >
+                                {up.status === 'Sold' ? 'Relist' : 'Mark Sold'}
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => void deleteResource(up.id)}

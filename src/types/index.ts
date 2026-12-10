@@ -16,7 +16,14 @@ export type ResourceAction = 'Sell' | 'Rent' | 'Donate' | 'Borrow' | 'Exchange';
 
 export type ResourceCondition = 'Like New' | 'Good' | 'Usable';
 
-export type ResourceStatus = 'Available' | 'Sold' | 'Paused' | 'Reserved' | 'Completed';
+export type ResourceStatus = 'Available' | 'Reserved' | 'Rented' | 'Sold' | 'Paused' | 'Completed';
+
+export type HandoverLifecycleStatus =
+  | 'Pending Handover'
+  | 'Rented'
+  | 'Completed'
+  | 'Returned'
+  | 'Cancelled';
 
 export type BorrowLifecycleStatus = 'Available' | 'Requested' | 'Borrowed' | 'Returned';
 
@@ -101,6 +108,12 @@ export interface ResourceItem {
   sellerRating: number;
   verified: boolean;
   status: ResourceStatus;
+  reservedByEmail?: string;
+  reservedByName?: string;
+  reservedAtMs?: number;
+  reservedTxId?: string;
+  reservedOrderId?: string;
+  rentedDueAtMs?: number;
   views: number;
   createdAt: string;
   tags: string[];
@@ -235,6 +248,7 @@ export interface PaymentOrder {
   settlementNote?: string;
   failureReason?: string;
   rentDuration?: string;
+  rentalDays?: number;
   rentReturnDate?: string;
   rentMutualNote?: string;
   buyerPhone?: string;
@@ -275,9 +289,18 @@ export interface CampusTransaction {
   settlementNote?: string;
   negotiationId?: string;
   status: string;
+  handoverStatus?: HandoverLifecycleStatus;
   borrowStatus?: BorrowLifecycleStatus;
   rentDuration?: string;
+  rentalDays?: number;
+  rentalStartMs?: number;
+  rentalDueAtMs?: number;
   returnDate?: string;
+  createdAtMs?: number;
+  reminder48hSent?: boolean;
+  alert24hSent?: boolean;
+  alert2hSent?: boolean;
+  alertOverdueSent?: boolean;
   damageReported?: boolean;
   damageNote?: string;
   damageFineAmount?: number;
@@ -373,6 +396,7 @@ export interface ActiveSessionInfo {
   role: 'student' | 'admin';
   loginAt: string;
   lastActiveAt: number;
+  lastHeartbeatAt?: number;
   deviceLabel?: string;
   ip?: string;
 }
@@ -426,9 +450,17 @@ export interface SiteActivityEvent {
 export interface PublicMetrics {
   totalRegisteredUsers: number;
   activeLoggedInUsers: number;
+  onlineNowUsers: number;
+  signedInTodayUsers: number;
   totalActiveSessions: number;
   totalListings: number;
   totalOrders: number;
+  onlineUsers?: Array<{
+    email: string;
+    name: string;
+    department: DepartmentCode;
+    lastHeartbeatAt: number;
+  }>;
 }
 
 export interface LeaderboardEntry {
@@ -493,6 +525,7 @@ export interface PaymentCheckoutRequest {
   negotiationId?: string;
   fineTxId?: string;
   rentWeeks?: number;
+  rentalDays?: number;
   rentReturnDate?: string;
   rentMutualNote?: string;
   buyerPhone?: string;

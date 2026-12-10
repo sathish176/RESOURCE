@@ -36,6 +36,28 @@ import type {
 } from '../types';
 
 const PREFS_STORAGE_KEY = 'resource_psgitech_ui_prefs_v1';
+const AUTH_TOKEN_STORAGE_KEY = 'resource_auth_token_v1';
+
+function loadStoredAuthToken(): string | null {
+  try {
+    const val = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredAuthToken(token: string | null | undefined) {
+  try {
+    if (token && token.trim()) {
+      localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token.trim());
+    } else {
+      localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 interface AddResourceInput {
   id?: string;
@@ -84,6 +106,7 @@ export interface CreatePaymentOrderPayload {
   paymentMethod: PaymentMethod;
   negotiationId?: string;
   fineTxId?: string;
+  rentalDays?: number;
   rentWeeks?: number;
   rentReturnDate?: string;
   rentMutualNote?: string;
@@ -183,6 +206,9 @@ interface AppContextValue {
     }
   ) => Promise<void>;
   chargeDamageFine: (txId: string, fineAmount: number, damageNote: string) => Promise<boolean>;
+  confirmHandover: (txId: string) => Promise<boolean>;
+  rejectHandover: (txId: string) => Promise<boolean>;
+  confirmReturn: (txId: string) => Promise<boolean>;
   createPaymentOrder: (payload: CreatePaymentOrderPayload) => Promise<CreatePaymentOrderResult>;
   cancelPaymentOrder: (orderId: string) => Promise<void>;
   quickCheckoutRequest: PaymentCheckoutRequest | null;
@@ -191,6 +217,7 @@ interface AppContextValue {
     options?: {
       negotiationId?: string;
       amountInr?: number;
+      rentalDays?: number;
       rentWeeks?: number;
       rentReturnDate?: string;
       rentMutualNote?: string;
@@ -290,9 +317,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
   const prefs = useMemo(() => loadUiPrefs(), []);
 
-  // In-memory auth token only (never persisted to localStorage) + HttpOnly cookie from server
-  const authTokenRef = useRef<string | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
+  // HttpOnly cookie from server + localStorage fallback bearer token for 30-day persistence
+  const authTokenRef = useRef<string | null>(loadStoredAuthToken());
 
   const [user, setUser] = useState<StudentUser | null>(null);
   const [sessionChecked, setSessionChecked] = useState(false);
@@ -300,6 +326,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [publicMetrics, setPublicMetrics] = useState<PublicMetrics>({
     totalRegisteredUsers: 0,
     activeLoggedInUsers: 0,
+    onlineNowUsers: 0,
+    signedInTodayUsers: 0,
     totalActiveSessions: 0,
     totalListings: 0,
     totalOrders: 0,
@@ -437,6 +465,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const clearAuthLocal = useCallback(() => {
     authTokenRef.current = null;
+    saveStoredAuthToken(null);
     setUser(null);
     setTransactions([]);
     setNegotiations([]);
@@ -461,7 +490,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [apiFetch, applyServerState, clearAuthLocal]);
 
-  // Initial session restoration (survives page refresh; expires after 10 min inactivity)
+  // Initial session restoration (30-day persistent login; auto-enters website without login screen)
   useEffect(() => {
     let active = true;
     const initSession = async () => {
@@ -476,7 +505,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
         if (data?.metrics) setPublicMetrics(data.metrics);
         if (data?.authenticated && data?.user) {
-          if (data.token) authTokenRef.current = data.token;
+          if (data.token) {
+            authTokenRef.current = data.token;
+            saveStoredAuthToken(data.token);
+          }
           setUser(data.user);
           if (data.state) applyServerState(data.state);
         } else if (data) {
@@ -495,173 +527,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [fetchJsonWithRetry, applyServerState, clearAuthLocal]);
 
-  // Real-time WebSocket connection + public metrics sync (gracefully skips retries in serverless envs)
-  useEffect(() => {
-    let cancelled = false;
-    let reconnectTimer: number | undefined;
-    let attempt = 0;
-    let openedOnce = false;
-
-    const connect = () => {
-      if (cancelled) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(wsUrl);
-      } catch {
-        return;
-      }
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        openedOnce = true;
-        attempt = 0;
-        if (authTokenRef.current) {
-          ws.send(JSON.stringify({ type: 'auth', token: authTokenRef.current }));
-        }
-      };
-
-      ws.onmessage = (evt) => {
-        try {
-          const msg = JSON.parse(String(evt.data)) as {
-            type?: string;
-            topic?: string;
-            metrics?: PublicMetrics;
-          };
-          if (msg.metrics) {
-            setPublicMetrics(msg.metrics);
-          }
-          if (msg.type === 'state:changed' && authTokenRef.current) {
-            if (msg.topic !== 'metrics') {
-              void refreshState();
-            }
-          }
-        } catch {
-          // Ignore malformed WS message
-        }
-      };
-
-      ws.onclose = () => {
-        if (wsRef.current === ws) wsRef.current = null;
-        if (cancelled) return;
-        attempt += 1;
-        // On serverless platforms (e.g. Vercel) without persistent /ws, stop retrying cleanly and rely on HTTP sync
-        if (!openedOnce && attempt >= 2) {
-          return;
-        }
-        const capped = Math.min(attempt, 5);
-        const delay = Math.min(15000, 1000 * Math.pow(2, capped));
-        reconnectTimer = window.setTimeout(connect, delay);
-      };
-
-      ws.onerror = () => {
-        // Close will trigger cleanup/retry
-      };
-    };
-
-    connect();
-
-    return () => {
-      cancelled = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      wsRef.current?.close();
-    };
-  }, [refreshState]);
-
-  // Authenticate existing WS whenever user logs in
-  useEffect(() => {
-    if (user && authTokenRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'auth', token: authTokenRef.current }));
-    }
-  }, [user]);
-
-  // Sliding 10-minute session heartbeat, visibility expiry check, and fallback sync
+  // Exact live metrics & catalog visibility:
+  // - Heartbeat every 30s (marks user online within 90s window)
+  // - HTTP polling every 10s (metrics + all new/updated listings across signed-in users; no WebSockets on Vercel)
   useEffect(() => {
     if (!user) {
-      const publicTimer = window.setInterval(async () => {
+      const pollPublicMetrics = async () => {
         try {
           const res = await fetch('/api/public-metrics');
           const data = await readJsonSafe<{ ok?: boolean; metrics?: PublicMetrics }>(res);
           if (data?.ok && data?.metrics) setPublicMetrics(data.metrics);
         } catch {
-          // Ignore
+          // Ignore transient network errors
         }
+      };
+      const publicTimer = window.setInterval(() => {
+        void pollPublicMetrics();
       }, 10000);
       return () => window.clearInterval(publicTimer);
     }
 
-    let lastActivityAt = Date.now();
-    let lastHeartbeatAt = Date.now();
-
-    const markActivity = () => {
-      const now = Date.now();
-      lastActivityAt = now;
-      if (now - lastHeartbeatAt >= 45000) {
-        lastHeartbeatAt = now;
-        void apiFetch('/api/auth/heartbeat', { method: 'POST' })
-          .then(async (res) => {
-            if (res.status === 401) {
-              clearAuthLocal();
-              showToast('Session expired after 10 minutes of inactivity. Please sign in again.', 'error');
-              return;
-            }
-            const data = await readJsonSafe<{ metrics?: PublicMetrics }>(res);
-            if (data?.metrics) setPublicMetrics(data.metrics);
-          })
-          .catch(() => {});
-      }
-    };
-
-    const verifySessionStillActive = async () => {
+    const sendHeartbeat = async () => {
       try {
-        const res = await apiFetch('/api/auth/session');
-        const data = await readJsonSafe<{
-          metrics?: PublicMetrics;
-          authenticated?: boolean;
-          state?: ScopedServerState;
-        }>(res);
-        if (!data) return;
-        if (data.metrics) setPublicMetrics(data.metrics);
-        if (!data.authenticated) {
+        const res = await apiFetch('/api/auth/heartbeat', { method: 'POST' });
+        if (res.status === 401) {
           clearAuthLocal();
-          showToast('Session expired after 10 minutes of inactivity. Please sign in again.', 'error');
-        } else if (data.state) {
-          applyServerState(data.state);
+          return;
         }
+        const data = await readJsonSafe<{ metrics?: PublicMetrics }>(res);
+        if (data?.metrics) setPublicMetrics(data.metrics);
       } catch {
         // Ignore transient network errors
       }
     };
 
-    const onVisibilityChange = () => {
+    void sendHeartbeat();
+
+    const heartbeatTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void verifySessionStillActive();
+        void sendHeartbeat();
       }
-    };
+    }, 30000);
 
-    window.addEventListener('pointerdown', markActivity, { passive: true });
-    window.addEventListener('keydown', markActivity, { passive: true });
-    window.addEventListener('scroll', markActivity, { passive: true });
-    document.addEventListener('visibilitychange', onVisibilityChange);
-
-    const syncInterval = window.setInterval(() => {
-      if (document.visibilityState !== 'visible') return;
-      if (Date.now() - lastActivityAt >= 10 * 60 * 1000) {
-        void verifySessionStillActive();
-      } else {
+    const statePollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
         void refreshState();
       }
-    }, 8000);
+    }, 10000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void sendHeartbeat();
+        void refreshState();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
-      window.removeEventListener('pointerdown', markActivity);
-      window.removeEventListener('keydown', markActivity);
-      window.removeEventListener('scroll', markActivity);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.clearInterval(syncInterval);
+      window.clearInterval(heartbeatTimer);
+      window.clearInterval(statePollTimer);
     };
-  }, [user, apiFetch, applyServerState, clearAuthLocal, refreshState, showToast]);
+  }, [user, apiFetch, clearAuthLocal, refreshState]);
 
   const requirePsgUser = () => {
     if (!user || !isPsgCollegeEmail(user.email)) {
@@ -964,6 +892,66 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const confirmHandover = async (txId: string): Promise<boolean> => {
+    if (!requirePsgUser()) return false;
+    try {
+      const res = await apiFetch(`/api/transactions/${encodeURIComponent(txId)}/confirm-handover`, {
+        method: 'POST',
+      });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not confirm handover.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Handover confirmed!');
+      return true;
+    } catch {
+      showToast('Network error confirming handover.', 'error');
+      return false;
+    }
+  };
+
+  const rejectHandover = async (txId: string): Promise<boolean> => {
+    if (!requirePsgUser()) return false;
+    try {
+      const res = await apiFetch(`/api/transactions/${encodeURIComponent(txId)}/reject-handover`, {
+        method: 'POST',
+      });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not reject handover.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Reservation cancelled — item is Available again.');
+      return true;
+    } catch {
+      showToast('Network error rejecting handover.', 'error');
+      return false;
+    }
+  };
+
+  const confirmReturn = async (txId: string): Promise<boolean> => {
+    if (!requirePsgUser()) return false;
+    try {
+      const res = await apiFetch(`/api/transactions/${encodeURIComponent(txId)}/confirm-return`, {
+        method: 'POST',
+      });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not confirm return.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Return confirmed — item is Available again.');
+      return true;
+    } catch {
+      showToast('Network error confirming return.', 'error');
+      return false;
+    }
+  };
+
   // --- Campus Handover & Mutual Deal Orders ---
   const createPaymentOrder = async (payload: CreatePaymentOrderPayload): Promise<CreatePaymentOrderResult> => {
     if (!requirePsgUser()) {
@@ -988,7 +976,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
     }
     if (data.order?.status === 'Campus Handover') {
-      showToast(`${payload.actionType} confirmed via ${payload.paymentMethod}!`);
+      showToast(
+        payload.actionType === 'Fine'
+          ? `Damage fine settled via ${payload.paymentMethod}!`
+          : `Reserved / Pending handover with seller (${payload.paymentMethod})!`
+      );
     }
     return data;
   };
@@ -1007,6 +999,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     options?: {
       negotiationId?: string;
       amountInr?: number;
+      rentalDays?: number;
       rentWeeks?: number;
       rentReturnDate?: string;
       rentMutualNote?: string;
@@ -1023,8 +1016,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       showToast('This is your own listing.', 'error');
       return;
     }
-    if (item.status === 'Sold' || item.quantity <= 0) {
-      showToast('This resource is already Sold Out.', 'error');
+    if (item.status === 'Reserved') {
+      showToast('This resource is Reserved / Pending handover with another buyer.', 'error');
+      return;
+    }
+    if (item.status === 'Rented') {
+      showToast('This resource is currently Rented out.', 'error');
+      return;
+    }
+    if (item.status === 'Sold' || item.status === 'Paused' || item.quantity <= 0) {
+      showToast(item.status === 'Paused' ? 'This listing is currently paused.' : 'This resource is already Sold Out.', 'error');
       return;
     }
 
@@ -1039,13 +1040,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             (n.buyerId === user.id || n.buyerEmail?.toLowerCase() === user.email.toLowerCase())
         );
 
-    const rentWeeks = options?.rentWeeks || 1;
-    const listedTotal = item.action === 'Rent' ? item.price * rentWeeks : item.price;
+    const rentalDays = Math.max(
+      1,
+      Math.min(365, Math.floor(options?.rentalDays || (options?.rentWeeks ? options.rentWeeks * 7 : 7)))
+    );
+    const rentWeeks = Math.max(1, Math.round((rentalDays / 7) * 10) / 10);
+    const calcRentalTotal = (unitPrice: number) => {
+      const perDay = item.rentPeriodUnit === 'month' ? unitPrice / 30 : unitPrice / 7;
+      return Math.max(1, Math.round(perDay * rentalDays));
+    };
+    const listedTotal = item.action === 'Rent' ? calcRentalTotal(item.price) : item.price;
     const finalAmount =
       options?.amountInr ??
       (acceptedNeg?.agreedPrice
         ? item.action === 'Rent'
-          ? acceptedNeg.agreedPrice * rentWeeks
+          ? calcRentalTotal(acceptedNeg.agreedPrice)
           : acceptedNeg.agreedPrice
         : listedTotal);
 
@@ -1062,6 +1071,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         options?.paymentMethod ||
         (item.action === 'Rent' ? 'Mutual Deal (Settle with Owner)' : 'Cash on Campus Handover'),
       negotiationId: acceptedNeg?.id || options?.negotiationId,
+      rentalDays: item.action === 'Rent' ? rentalDays : undefined,
       rentWeeks: item.action === 'Rent' ? rentWeeks : undefined,
       rentReturnDate: options?.rentReturnDate,
       rentMutualNote: options?.rentMutualNote,
@@ -1666,7 +1676,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!res.ok || !data.ok || !data.user) {
       return { ok: false, error: data.error || 'Could not register account.' };
     }
-    if (data.token) authTokenRef.current = data.token;
+    if (data.token) {
+      authTokenRef.current = data.token;
+      saveStoredAuthToken(data.token);
+    }
     if (data.state) applyServerState(data.state);
     const sessionUser: StudentUser = data.user;
     setUser(sessionUser);
@@ -1714,7 +1727,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         error: data.error || 'Sign in failed.',
       };
     }
-    if (data.token) authTokenRef.current = data.token;
+    if (data.token) {
+      authTokenRef.current = data.token;
+      saveStoredAuthToken(data.token);
+    }
     if (data.state) applyServerState(data.state);
     const sessionUser: StudentUser = data.user;
     setUser(sessionUser);
@@ -1834,6 +1850,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         updateTransactionStatus,
         updateTransactionReturnCheck,
         chargeDamageFine,
+        confirmHandover,
+        rejectHandover,
+        confirmReturn,
         createPaymentOrder,
         cancelPaymentOrder,
         quickCheckoutRequest,
@@ -1865,7 +1884,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         adminUpdateMediation,
         updateAccountDetails,
         markNotificationsRead,
-        loggedInMembersCount: publicMetrics.activeLoggedInUsers,
+        loggedInMembersCount: publicMetrics.onlineNowUsers ?? publicMetrics.activeLoggedInUsers,
         totalRegisteredUsers: publicMetrics.totalRegisteredUsers,
         registerAccount,
         loginWithPassword,

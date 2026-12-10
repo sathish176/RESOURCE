@@ -78,12 +78,14 @@ export function Navbar() {
     isMainCreator,
     wishlist,
     notifications,
+    transactions,
     announcement,
     setAuthModalOpen,
     logoutUser,
     markNotificationsRead,
     recordSearchLog,
   } = useApp();
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [scrolled, setScrolled] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [deptDropdown, setDeptDropdown] = useState(false);
@@ -97,6 +99,11 @@ export function Navbar() {
     const onScroll = () => setScrolled(window.scrollY > 24);
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -115,6 +122,30 @@ export function Navbar() {
   };
 
   const unreadCount = notifications.filter((n) => n.unread).length;
+
+  const formatCountdown = (ms: number) => {
+    const totalMinutes = Math.max(1, Math.floor(Math.abs(ms) / 60000));
+    const hrs = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    if (hrs >= 24) {
+      const days = Math.floor(hrs / 24);
+      const remHrs = hrs % 24;
+      return `${days}d ${remHrs}h`;
+    }
+    return hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+  };
+
+  // Strictly ONLY shown to the signed-in buyer whose active rental is <= 24h away or overdue
+  const buyerRentalAlerts = user
+    ? transactions.filter(
+        (tx) =>
+          tx.buyerEmail?.toLowerCase() === user.email.toLowerCase() &&
+          tx.type === 'Rent' &&
+          tx.handoverStatus === 'Rented' &&
+          typeof tx.rentalDueAtMs === 'number' &&
+          tx.rentalDueAtMs - nowMs <= 24 * 60 * 60 * 1000
+      )
+    : [];
 
   const navItems = [
     { label: 'Home', to: '/' },
@@ -538,6 +569,51 @@ export function Navbar() {
           )}
         </AnimatePresence>
       </nav>
+
+      {/* Buyer-Only Rental Expiry Banner (1 day before, 2 hours before, or overdue) */}
+      {buyerRentalAlerts.length > 0 && (
+        <div className="border-b border-amber-400/40 bg-[#140B29]/95 backdrop-blur-md px-3 sm:px-6 py-1.5">
+          <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-center sm:justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {buyerRentalAlerts.slice(0, 2).map((tx) => {
+                const dueMs = tx.rentalDueAtMs!;
+                const remaining = dueMs - nowMs;
+                const dueText = new Date(dueMs).toLocaleString('en-IN', {
+                  dateStyle: 'medium',
+                  timeStyle: 'short',
+                });
+                const isOverdue = remaining <= 0;
+                const isUrgent2h = !isOverdue && remaining <= 2 * 60 * 60 * 1000;
+                return (
+                  <span
+                    key={tx.id}
+                    className={`inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg border font-medium ${
+                      isOverdue
+                        ? 'bg-rose-500/20 border-rose-400/50 text-rose-100'
+                        : isUrgent2h
+                        ? 'bg-orange-500/20 border-orange-400/50 text-orange-100'
+                        : 'bg-amber-500/15 border-amber-400/40 text-amber-100'
+                    }`}
+                  >
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <strong className="text-white">{tx.resourceName}</strong>
+                    <span>· Due {dueText}</span>
+                    <span className="font-mono-num font-bold">
+                      ({isOverdue ? `OVERDUE by ${formatCountdown(remaining)}` : `${formatCountdown(remaining)} left`})
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+            <Link
+              to="/dashboard"
+              className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-bold text-[11px] hover:bg-amber-300 transition shrink-0"
+            >
+              View My Rentals →
+            </Link>
+          </div>
+        </div>
+      )}
     </header>
   );
 }

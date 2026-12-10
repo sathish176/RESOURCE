@@ -66,7 +66,9 @@ import {
 
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 export const SESSION_COOKIE_NAME = 'resource_session';
-const SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes inactivity / closed timeout
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days persistent login
+const ONLINE_WINDOW_MS = 90 * 1000; // 90 seconds active heartbeat window
+const HANDOVER_48H_MS = 48 * 60 * 60 * 1000;
 const CAMPUS_KV_KEY = 'resource:campus-state:v1';
 const MAX_ACTIVITY_EVENTS = 5000;
 
@@ -86,6 +88,7 @@ interface PasswordResetRecord {
 interface CampusState {
   registeredAccounts: RegisteredAccount[];
   sessions: StoredSession[];
+  revokedTokens: Array<{ tokenHash: string; expiresAt: number }>;
   loginEvents: LoginEvent[];
   activityLogs: SiteActivityEvent[];
   passwordResets: Record<string, PasswordResetRecord>;
@@ -227,6 +230,7 @@ function createDefaultState(): CampusState {
   return {
     registeredAccounts: [],
     sessions: [],
+    revokedTokens: [],
     loginEvents: [],
     activityLogs: [],
     passwordResets: {},
@@ -328,11 +332,18 @@ function sanitizeParsedState(parsed: Partial<CampusState>): { state: CampusState
   if (hasLegacyOnlinePayText) migrated = true;
   const announcement = !rawAnnouncement || hasLegacyOnlinePayText ? base.announcement : rawAnnouncement;
 
+  const rawSessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+  const sessions: StoredSession[] = rawSessions.map((s) => ({
+    ...s,
+    lastHeartbeatAt: typeof s.lastHeartbeatAt === 'number' ? s.lastHeartbeatAt : s.lastActiveAt,
+  }));
+
   const state: CampusState = {
     ...base,
     ...parsed,
     registeredAccounts,
-    sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+    sessions,
+    revokedTokens: Array.isArray(parsed.revokedTokens) ? parsed.revokedTokens.slice(0, 500) : [],
     loginEvents: Array.isArray(parsed.loginEvents) ? parsed.loginEvents.slice(0, MAX_ACTIVITY_EVENTS) : [],
     activityLogs: Array.isArray(parsed.activityLogs) ? parsed.activityLogs.slice(0, MAX_ACTIVITY_EVENTS) : [],
     passwordResets:
@@ -469,6 +480,89 @@ function recordLoginEvent(entry: {
   campusState.loginEvents = [evt, ...campusState.loginEvents].slice(0, MAX_ACTIVITY_EVENTS);
 }
 
+function formatDueStamp(ms: number): string {
+  return new Date(ms).toLocaleString('en-IN', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
+
+export function checkOverdueHandoversAndRentals(): boolean {
+  const now = Date.now();
+  let changed = false;
+
+  campusState.transactions = campusState.transactions.map((tx) => {
+    let next = tx;
+
+    // Part 5: 48-hour seller non-response reminder (never auto-sell)
+    const txCreatedMs = tx.createdAtMs ?? (tx.date ? Date.parse(tx.date) : 0);
+    if (
+      (tx.type === 'Purchase' || tx.type === 'Rent') &&
+      tx.handoverStatus === 'Pending Handover' &&
+      txCreatedMs > 0 &&
+      now - txCreatedMs >= HANDOVER_48H_MS &&
+      !tx.reminder48hSent
+    ) {
+      changed = true;
+      next = { ...next, reminder48hSent: true };
+      pushNotification(
+        `48h Reminder: Handover for "${tx.resourceName}" with ${tx.buyerName || 'buyer'} is still awaiting your confirmation. Confirm handover or Reject / Cancel to release it.`,
+        tx.sellerEmail
+      );
+      pushNotification(
+        `48h Reminder: Seller ${tx.sellerName || tx.counterpartName} has not confirmed handover for "${tx.resourceName}" after 48 hours. Contact them directly via Phone/WhatsApp.`,
+        tx.buyerEmail
+      );
+      pushNotification(
+        `48h Pending Handover Alert: "${tx.resourceName}" (${tx.buyerName || 'Buyer'} <-> ${tx.sellerName || tx.counterpartName}) has been waiting over 48 hours without seller response.`,
+        MAIN_CREATOR.email
+      );
+      logSiteActivity({
+        action: 'payment',
+        actorEmail: tx.sellerEmail || 'system@psgitech.ac.in',
+        actorName: tx.sellerName || tx.counterpartName || 'System',
+        target: tx.resourceName,
+        detail: `48h unconfirmed handover alert sent to buyer, seller, and Main Creator.`,
+      });
+    }
+
+    // Part 6: Rental 24h, 2h, and overdue alerts ONLY to that buyer
+    if (next.type === 'Rent' && next.handoverStatus === 'Rented' && next.rentalDueAtMs && next.buyerEmail) {
+      const remaining = next.rentalDueAtMs - now;
+      const dueStr = formatDueStamp(next.rentalDueAtMs);
+      if (remaining <= 0 && !next.alertOverdueSent) {
+        changed = true;
+        next = { ...next, alertOverdueSent: true };
+        pushNotification(
+          `OVERDUE RENTAL: "${next.resourceName}" was due on ${dueStr}. Please return it to ${next.sellerName || next.counterpartName} immediately!`,
+          next.buyerEmail
+        );
+      } else if (remaining > 0 && remaining <= 2 * 60 * 60 * 1000 && !next.alert2hSent) {
+        changed = true;
+        next = { ...next, alert2hSent: true };
+        pushNotification(
+          `Rental Due in < 2 Hours: "${next.resourceName}" must be returned by ${dueStr}.`,
+          next.buyerEmail
+        );
+      } else if (remaining > 2 * 60 * 60 * 1000 && remaining <= 24 * 60 * 60 * 1000 && !next.alert24hSent) {
+        changed = true;
+        next = { ...next, alert24hSent: true };
+        pushNotification(
+          `Rental Due Tomorrow (< 24 Hours): "${next.resourceName}" is due on ${dueStr}.`,
+          next.buyerEmail
+        );
+      }
+    }
+
+    return next;
+  });
+
+  if (changed) {
+    persistState();
+  }
+  return changed;
+}
+
 export function pruneExpiredSessions(): boolean {
   const now = Date.now();
   const active: StoredSession[] = [];
@@ -493,11 +587,17 @@ export function pruneExpiredSessions(): boolean {
         actorName: s.name,
         actorDept: s.department,
         target: s.deviceLabel || 'Session',
-        detail: 'Session expired due to inactivity or timeout.',
+        detail: '30-day session expired.',
         ip: s.ip,
         deviceLabel: s.deviceLabel,
       });
     }
+  }
+
+  const nextRevoked = campusState.revokedTokens.filter((r) => r.expiresAt > now).slice(0, 500);
+  if (nextRevoked.length !== campusState.revokedTokens.length) {
+    campusState.revokedTokens = nextRevoked;
+    changed = true;
   }
 
   if (changed) {
@@ -507,15 +607,59 @@ export function pruneExpiredSessions(): boolean {
   return changed;
 }
 
-export function getPublicMetrics(): PublicMetrics {
+export function getPublicMetrics(viewerUser?: StudentUser | null): PublicMetrics {
   pruneExpiredSessions();
-  const activeEmails = new Set(campusState.sessions.map((s) => s.email.trim().toLowerCase()));
+  const now = Date.now();
+  const onlineSessions = campusState.sessions.filter(
+    (s) => now - (s.lastHeartbeatAt ?? s.lastActiveAt) <= ONLINE_WINDOW_MS
+  );
+  const onlineByEmail = new Map<
+    string,
+    { email: string; name: string; department: StudentUser['department']; lastHeartbeatAt: number }
+  >();
+  for (const s of onlineSessions) {
+    const clean = s.email.trim().toLowerCase();
+    const hb = s.lastHeartbeatAt ?? s.lastActiveAt;
+    const prev = onlineByEmail.get(clean);
+    if (!prev || hb > prev.lastHeartbeatAt) {
+      onlineByEmail.set(clean, {
+        email: clean,
+        name: s.name,
+        department: s.department,
+        lastHeartbeatAt: hb,
+      });
+    }
+  }
+
+  const todayDate = new Date(now).toISOString().slice(0, 10);
+  const startOfTodayMs = Date.parse(`${todayDate}T00:00:00.000Z`);
+  const signedInTodayEmails = new Set<string>();
+  for (const ev of campusState.loginEvents) {
+    if ((ev.event === 'login' || ev.event === 'register') && ev.timestamp.startsWith(todayDate)) {
+      signedInTodayEmails.add(ev.email.trim().toLowerCase());
+    }
+  }
+  for (const s of campusState.sessions) {
+    const activeMs = s.lastHeartbeatAt ?? s.lastActiveAt;
+    if (activeMs >= startOfTodayMs) {
+      signedInTodayEmails.add(s.email.trim().toLowerCase());
+    }
+  }
+
+  const showOnlineUsers = Boolean(viewerUser && isMainCreatorEmail(viewerUser.email));
+  const onlineUsers = showOnlineUsers
+    ? Array.from(onlineByEmail.values()).sort((a, b) => b.lastHeartbeatAt - a.lastHeartbeatAt)
+    : undefined;
+
   return {
     totalRegisteredUsers: campusState.registeredAccounts.length,
-    activeLoggedInUsers: activeEmails.size,
+    activeLoggedInUsers: onlineByEmail.size,
+    onlineNowUsers: onlineByEmail.size,
+    signedInTodayUsers: signedInTodayEmails.size,
     totalActiveSessions: campusState.sessions.length,
     totalListings: campusState.resources.length,
     totalOrders: campusState.transactions.length,
+    ...(onlineUsers ? { onlineUsers } : {}),
   };
 }
 
@@ -620,21 +764,18 @@ function setSessionCookie(req: Request, res: Response, token: string) {
     'Path=/',
     'HttpOnly',
     `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+    'SameSite=Lax',
   ];
   if (isHttpsRequest(req)) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
+    parts.push('Secure');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function clearSessionCookie(req: Request, res: Response) {
-  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0', 'SameSite=Lax'];
   if (isHttpsRequest(req)) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
+    parts.push('Secure');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
@@ -662,7 +803,12 @@ export function resolveSessionByToken(
 ): { user: StudentUser; session: StoredSession; tokenToRefresh?: string } | null {
   if (!token) return null;
   const tokenHash = sha256Hex(token);
-  if (revokedTokenHashes.has(tokenHash)) return null;
+  if (
+    revokedTokenHashes.has(tokenHash) ||
+    campusState.revokedTokens.some((r) => safeTimingEqualHex(r.tokenHash, tokenHash))
+  ) {
+    return null;
+  }
 
   pruneExpiredSessions();
 
@@ -679,7 +825,7 @@ export function resolveSessionByToken(
     }
   }
 
-  // Cross-instance stateless fallback for signed v2 tokens (e.g., separate Vercel serverless instances)
+  // Cross-instance fallback for signed 30-day v2 tokens (e.g., separate Vercel serverless instances)
   const signed = verifySignedSessionToken(token);
   if (!signed) return null;
 
@@ -711,8 +857,9 @@ export function resolveSessionByToken(
     campusState.registeredAccounts = [account, ...campusState.registeredAccounts];
   }
 
+  const now = Date.now();
   const hydratedSess: StoredSession = {
-    sessionId: signed.sid || `sess-${Date.now()}`,
+    sessionId: signed.sid || `sess-${now}`,
     tokenHash,
     userId: account.id,
     email: cleanEmail,
@@ -720,8 +867,9 @@ export function resolveSessionByToken(
     department: account.department,
     role: isMainCreatorEmail(cleanEmail) ? 'admin' : 'student',
     loginAt: nowStamp(),
-    lastActiveAt: Date.now(),
-    expiresAt: Date.now() + SESSION_TTL_MS,
+    lastActiveAt: now,
+    lastHeartbeatAt: now,
+    expiresAt: now + SESSION_TTL_MS,
     deviceLabel,
     ip,
   };
@@ -769,7 +917,7 @@ function isParticipant(
 function buildScopedStateForUser(user: StudentUser) {
   const isAdmin = isMainCreatorEmail(user.email);
   const uEmail = user.email.trim().toLowerCase();
-  const metrics = getPublicMetrics();
+  const metrics = getPublicMetrics(user);
 
   return {
     metrics,
@@ -991,13 +1139,19 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     });
   });
 
-  app.get('/api/public-metrics', (_req, res) => {
+  app.get('/api/public-metrics', async (_req, res) => {
+    if (hasRemoteKv()) {
+      await syncCampusStateFromKv();
+    }
     res.json({ ok: true, metrics: getPublicMetrics() });
   });
 
   // --- Session & Auth Routes ---
-  app.get('/api/auth/session', (req: AuthedRequest, res) => {
+  app.get('/api/auth/session', async (req: AuthedRequest, res) => {
     try {
+      if (hasRemoteKv()) {
+        await syncCampusStateFromKv();
+      }
       const resolved = resolveAuthSession(req);
       if (!resolved) {
         clearSessionCookie(req, res);
@@ -1008,10 +1162,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
           metrics: getPublicMetrics(),
         });
       }
-      resolved.session.lastActiveAt = Date.now();
-      resolved.session.expiresAt = Date.now() + SESSION_TTL_MS;
-      const activeToken = resolved.tokenToRefresh || extractToken(req) || '';
+      const now = Date.now();
+      resolved.session.lastActiveAt = now;
+      resolved.session.lastHeartbeatAt = now;
+      resolved.session.expiresAt = now + SESSION_TTL_MS;
+      checkOverdueHandoversAndRentals();
+      const activeToken =
+        resolved.tokenToRefresh ||
+        issueSignedSessionToken(resolved.user, resolved.session.sessionId, resolved.session.expiresAt);
       if (activeToken) {
+        resolved.session.tokenHash = sha256Hex(activeToken);
         setSessionCookie(req, res, activeToken);
       }
       persistState();
@@ -1020,7 +1180,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         authenticated: true,
         user: resolved.user,
         token: activeToken,
-        metrics: getPublicMetrics(),
+        metrics: getPublicMetrics(resolved.user),
         state: buildScopedStateForUser(resolved.user),
       });
     } catch (err) {
@@ -1031,11 +1191,14 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
 
   app.post('/api/auth/heartbeat', requireAuth, (req: AuthedRequest, res) => {
     if (req.authSession) {
-      req.authSession.lastActiveAt = Date.now();
-      req.authSession.expiresAt = Date.now() + SESSION_TTL_MS;
+      const now = Date.now();
+      req.authSession.lastHeartbeatAt = now;
+      req.authSession.lastActiveAt = now;
+      req.authSession.expiresAt = now + SESSION_TTL_MS;
+      checkOverdueHandoversAndRentals();
       persistState();
     }
-    res.json({ ok: true, metrics: getPublicMetrics() });
+    res.json({ ok: true, metrics: getPublicMetrics(req.authUser) });
   });
 
   app.post('/api/auth/register', (req, res) => {
@@ -1091,9 +1254,10 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         createdAt: new Date().toISOString().slice(0, 10),
       };
 
+      const now = Date.now();
       const sessionUser = toSessionUser(newAcc);
-      const sessionId = `sess-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-      const expiresAt = Date.now() + SESSION_TTL_MS;
+      const sessionId = `sess-${now}-${crypto.randomBytes(3).toString('hex')}`;
+      const expiresAt = now + SESSION_TTL_MS;
       const rawToken = issueSignedSessionToken(sessionUser, sessionId, expiresAt);
       const deviceLabel = extractDeviceLabel(req);
       const ip = extractClientIp(req);
@@ -1106,7 +1270,8 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         department: sessionUser.department,
         role: sessionUser.role,
         loginAt: nowStamp(),
-        lastActiveAt: Date.now(),
+        lastActiveAt: now,
+        lastHeartbeatAt: now,
         expiresAt,
         deviceLabel,
         ip,
@@ -1250,9 +1415,10 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         });
       }
 
+      const now = Date.now();
       const sessionUser = toSessionUser(account);
-      const sessionId = `sess-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-      const expiresAt = Date.now() + SESSION_TTL_MS;
+      const sessionId = `sess-${now}-${crypto.randomBytes(3).toString('hex')}`;
+      const expiresAt = now + SESSION_TTL_MS;
       const rawToken = issueSignedSessionToken(sessionUser, sessionId, expiresAt);
       const sessionRecord: StoredSession = {
         sessionId,
@@ -1263,7 +1429,8 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         department: sessionUser.department,
         role: sessionUser.role,
         loginAt: nowStamp(),
-        lastActiveAt: Date.now(),
+        lastActiveAt: now,
+        lastHeartbeatAt: now,
         expiresAt,
         deviceLabel,
         ip,
@@ -1313,6 +1480,10 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     if (token) {
       const tokenHash = sha256Hex(token);
       revokedTokenHashes.add(tokenHash);
+      campusState.revokedTokens = [
+        { tokenHash, expiresAt: Date.now() + SESSION_TTL_MS },
+        ...campusState.revokedTokens.filter((r) => !safeTimingEqualHex(r.tokenHash, tokenHash)),
+      ].slice(0, 500);
       const sess = campusState.sessions.find((s) => safeTimingEqualHex(s.tokenHash, tokenHash));
       campusState.sessions = campusState.sessions.filter((s) => !safeTimingEqualHex(s.tokenHash, tokenHash));
       if (sess) {
@@ -1528,7 +1699,11 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
   });
 
   // --- Authenticated Scoped State ---
-  app.get('/api/campus-state', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/campus-state', requireAuth, async (req: AuthedRequest, res) => {
+    if (hasRemoteKv()) {
+      await syncCampusStateFromKv();
+    }
+    checkOverdueHandoversAndRentals();
     return res.json({ ok: true, state: buildScopedStateForUser(req.authUser!) });
   });
 
@@ -1962,6 +2137,21 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       nextQuantity = q;
     }
 
+    if (
+      updates.status !== undefined &&
+      updates.status !== existing.status &&
+      !isAdmin &&
+      (existing.status === 'Reserved' || existing.status === 'Rented')
+    ) {
+      return res.status(409).json({
+        ok: false,
+        error:
+          existing.status === 'Reserved'
+            ? 'This item is currently Reserved / Pending handover. Use Confirm Handover or Reject / Cancel in your Dashboard.'
+            : 'This item is currently Rented. Use Confirm return in your Dashboard when returned.',
+      });
+    }
+
     if (updates.status === 'Sold') nextQuantity = 0;
     if (updates.status === 'Available' && nextQuantity === 0) nextQuantity = 1;
 
@@ -2107,8 +2297,14 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     if (!resource) {
       return res.status(404).json({ ok: false, error: 'Resource not found.' });
     }
-    if (resource.status === 'Sold' || resource.quantity <= 0) {
-      return res.status(400).json({ ok: false, error: 'This resource is already sold out.' });
+    if (
+      resource.status === 'Sold' ||
+      resource.status === 'Reserved' ||
+      resource.status === 'Rented' ||
+      resource.status === 'Paused' ||
+      resource.quantity <= 0
+    ) {
+      return res.status(400).json({ ok: false, error: `This resource is currently ${resource.status}.` });
     }
     if (
       resource.sellerId === user.id ||
@@ -2299,9 +2495,29 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       const paymentMethod = body.paymentMethod as PaymentMethod;
       const buyerPhone = String(body.buyerPhone ?? buyer.phone ?? '').trim();
       const buyerWhatsapp = String(body.buyerWhatsapp ?? buyer.whatsapp ?? buyerPhone).trim();
-      const rentWeeks = Math.max(1, Math.floor(Number(body.rentWeeks || 1)));
+      const rawDays = Number(body.rentalDays);
+      const rawWeeks = Number(body.rentWeeks);
+      const rentalDays = Math.max(
+        1,
+        Math.min(
+          365,
+          Math.floor(
+            Number.isFinite(rawDays) && rawDays >= 1
+              ? rawDays
+              : Number.isFinite(rawWeeks) && rawWeeks >= 1
+              ? rawWeeks * 7
+              : 7
+          )
+        )
+      );
+      const rentWeeks = Math.max(1, Math.round((rentalDays / 7) * 10) / 10);
       const rentReturnDate = body.rentReturnDate ? String(body.rentReturnDate) : undefined;
       const rentMutualNote = body.rentMutualNote ? String(body.rentMutualNote) : undefined;
+
+      const calcRentalTotal = (unitPrice: number, unit: 'week' | 'month' | undefined, days: number) => {
+        const perDay = unit === 'month' ? unitPrice / 30 : unitPrice / 7;
+        return Math.max(1, Math.round(perDay * days));
+      };
 
       if (!['Purchase', 'Rent', 'Fine'].includes(actionType)) {
         return res.status(400).json({ ok: false, error: 'Invalid order type.' });
@@ -2359,14 +2575,22 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         if (!resource) {
           return res.status(404).json({ ok: false, error: 'Resource not found.' });
         }
-        if (resource.status === 'Sold' || resource.status === 'Paused' || resource.status === 'Reserved' || resource.quantity <= 0) {
+        if (
+          resource.status === 'Sold' ||
+          resource.status === 'Paused' ||
+          resource.status === 'Reserved' ||
+          resource.status === 'Rented' ||
+          resource.quantity <= 0
+        ) {
           return res.status(409).json({
             ok: false,
             error:
               resource.status === 'Paused'
                 ? 'This listing is currently paused by the seller.'
                 : resource.status === 'Reserved'
-                ? 'This listing is currently reserved by another buyer.'
+                ? 'This listing is Reserved / Pending handover with another buyer.'
+                : resource.status === 'Rented'
+                ? 'This listing is currently Rented out.'
                 : 'This resource is already Sold Out.',
           });
         }
@@ -2382,7 +2606,9 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         sellerEmail = resource.sellerEmail;
         sellerName = resource.sellerName;
         listedPriceInr =
-          actionType === 'Rent' ? Math.round(resource.price * rentWeeks) : Math.round(resource.price);
+          actionType === 'Rent'
+            ? calcRentalTotal(resource.price, resource.rentPeriodUnit, rentalDays)
+            : Math.round(resource.price);
 
         if (negotiationId) {
           const neg = campusState.negotiations.find((n) => n.id === negotiationId);
@@ -2399,7 +2625,9 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
             return res.status(409).json({ ok: false, error: 'This negotiated deal has already been completed.' });
           }
           amountInr =
-            actionType === 'Rent' ? Math.round(neg.agreedPrice * rentWeeks) : Math.round(neg.agreedPrice);
+            actionType === 'Rent'
+              ? calcRentalTotal(neg.agreedPrice, resource.rentPeriodUnit, rentalDays)
+              : Math.round(neg.agreedPrice);
         } else {
           amountInr = listedPriceInr;
         }
@@ -2410,18 +2638,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       }
 
       const now = Date.now();
-      const duplicate = campusState.paymentOrders.find(
-        (o) =>
-          o.buyerEmail.toLowerCase() === buyer.email.toLowerCase() &&
-          o.actionType === actionType &&
-          (actionType === 'Fine' ? o.fineTxId === fineTxId : o.resourceId === resourceId) &&
-          o.status === 'Campus Handover'
-      );
-      if (duplicate) {
-        return res.status(409).json({ ok: false, error: 'An order for this item has already been confirmed.' });
-      }
-
-      const orderId = `ord-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+      const orderId = `ord-${now}-${crypto.randomBytes(2).toString('hex')}`;
       const handoverOrder: PaymentOrder = {
         id: orderId,
         gateway: 'campus_handover',
@@ -2447,13 +2664,14 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         settlementMode: 'campus_handover',
         settlementStatus: 'Campus Handover',
         settlementNote: `Direct campus handover between ${buyer.name} and ${sellerName} (${paymentMethod}).`,
-        rentDuration: actionType === 'Rent' ? `${rentWeeks} Week(s)` : undefined,
+        rentDuration: actionType === 'Rent' ? `${rentalDays} Day(s)` : undefined,
+        rentalDays: actionType === 'Rent' ? rentalDays : undefined,
         rentReturnDate,
         rentMutualNote,
         buyerPhone,
         buyerWhatsapp,
         createdAt: nowStamp(),
-        expiresAt: now + 10 * 60 * 1000,
+        expiresAt: now + 48 * 60 * 60 * 1000,
       };
       campusState.paymentOrders = [handoverOrder, ...campusState.paymentOrders];
 
@@ -2481,8 +2699,12 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         );
       } else {
         const resObj = campusState.resources.find((r) => r.id === resourceId);
+        const estimatedDueMs = actionType === 'Rent' ? now + rentalDays * 86_400_000 : undefined;
+        const estimatedReturnDate =
+          rentReturnDate || (estimatedDueMs ? new Date(estimatedDueMs).toISOString().slice(0, 10) : undefined);
+
         const tx: CampusTransaction = {
-          id: `tx-${Date.now()}`,
+          id: `tx-${now}-${crypto.randomBytes(2).toString('hex')}`,
           type: actionType === 'Rent' ? 'Rent' : 'Purchase',
           resourceId,
           resourceName,
@@ -2512,22 +2734,35 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
           negotiationId,
           status:
             actionType === 'Rent'
-              ? `Rental Mutual Deal (${rentWeeks}w) · ${paymentMethod}`
-              : `Reserved · ${paymentMethod}`,
+              ? `Reserved / Pending handover (${rentalDays}d) · ${paymentMethod}`
+              : `Reserved / Pending handover · ${paymentMethod}`,
+          handoverStatus: 'Pending Handover',
           borrowStatus: actionType === 'Rent' ? 'Requested' : undefined,
-          rentDuration: actionType === 'Rent' ? `${rentWeeks} Week(s)` : undefined,
-          returnDate: rentReturnDate || (actionType === 'Rent' ? '2026-12-12' : undefined),
+          rentDuration: actionType === 'Rent' ? `${rentalDays} Day(s)` : undefined,
+          rentalDays: actionType === 'Rent' ? rentalDays : undefined,
+          returnDate: actionType === 'Rent' ? estimatedReturnDate : undefined,
           handoverPhoto: resObj?.images?.[0],
           note: rentMutualNote,
-          date: new Date().toISOString().slice(0, 10),
+          date: new Date(now).toISOString().slice(0, 10),
+          createdAtMs: now,
           amount: amountInr,
         };
         handoverOrder.transactionId = tx.id;
         campusState.transactions = [tx, ...campusState.transactions];
-        if (actionType === 'Purchase' && resObj) {
+
+        // Part 5 & 6: Mark item as Reserved (NOT Sold/Rented) until seller confirms in-person handover
+        if (resObj) {
           campusState.resources = campusState.resources.map((r) =>
             r.id === resObj.id
-              ? { ...r, quantity: Math.max(0, r.quantity - 1), status: r.quantity - 1 <= 0 ? 'Sold' : r.status }
+              ? {
+                  ...r,
+                  status: 'Reserved',
+                  reservedByEmail: buyer.email,
+                  reservedByName: buyer.name,
+                  reservedAtMs: now,
+                  reservedTxId: tx.id,
+                  reservedOrderId: orderId,
+                }
               : r
           );
         }
@@ -2536,21 +2771,34 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
             n.id === negotiationId ? { ...n, purchasedTxId: tx.id } : n
           );
         }
-        awardGreenPoints(buyer.email, 25);
-        awardGreenPoints(sellerEmail, 25);
       }
 
-      pushNotification(
-        `${buyer.name} confirmed ${actionType} (${paymentMethod}) for "${resourceName}" (₹${amountInr}).`,
-        sellerEmail
-      );
+      if (actionType === 'Fine') {
+        pushNotification(
+          `${buyer.name} settled the damage fine for "${resourceName}" (₹${amountInr} · ${paymentMethod}).`,
+          sellerEmail
+        );
+      } else {
+        pushNotification(
+          `${buyer.name} reserved "${resourceName}" (${actionType === 'Rent' ? `${rentalDays} day(s) rental` : 'Purchase'} · ₹${amountInr} via ${paymentMethod}). Meet on campus and press Confirm Handover or Reject / Cancel in your Dashboard.`,
+          sellerEmail
+        );
+        pushNotification(
+          `Reserved "${resourceName}" (${actionType === 'Rent' ? `${rentalDays} day(s)` : 'Purchase'}). Contact ${sellerName} via Phone/WhatsApp — seller will confirm handover in person.`,
+          buyer.email
+        );
+      }
+
       logSiteActivity({
         action: 'payment',
         actorEmail: buyer.email,
         actorName: buyer.name,
         actorDept: buyer.department,
         target: resourceName,
-        detail: `${actionType} handover confirmed (${paymentMethod}) · ₹${amountInr}.`,
+        detail:
+          actionType === 'Fine'
+            ? `Settled damage fine (${paymentMethod}) · ₹${amountInr}.`
+            : `Reserved "${resourceName}" for ${actionType}${actionType === 'Rent' ? ` (${rentalDays}d, ~${rentWeeks}w)` : ''} (${paymentMethod}) · ₹${amountInr} [Pending Seller Handover].`,
         ip: extractClientIp(req),
         deviceLabel: extractDeviceLabel(req),
       });
@@ -2572,23 +2820,49 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       return res.status(403).json({ ok: false, error: 'Forbidden.' });
     }
     if (order.status !== 'Cancelled') {
+      const linkedTx = order.transactionId
+        ? campusState.transactions.find((t) => t.id === order.transactionId)
+        : undefined;
+      if (linkedTx && (linkedTx.handoverStatus === 'Completed' || linkedTx.handoverStatus === 'Rented')) {
+        return res.status(409).json({
+          ok: false,
+          error: 'Handover already confirmed by seller. Contact seller directly.',
+        });
+      }
+
       order.status = 'Cancelled';
       order.settlementStatus = 'Cancelled';
       order.failureReason = 'Cancelled by buyer.';
       if (order.transactionId) {
         campusState.transactions = campusState.transactions.map((t) =>
           t.id === order.transactionId
-            ? { ...t, paymentStatus: 'Cancelled', settlementStatus: 'Cancelled', status: 'Cancelled by Buyer' }
+            ? {
+                ...t,
+                paymentStatus: 'Cancelled',
+                settlementStatus: 'Cancelled',
+                handoverStatus: 'Cancelled',
+                status: 'Cancelled by Buyer',
+              }
             : t
         );
       }
-      if (order.actionType === 'Purchase') {
+      if (order.negotiationId) {
+        campusState.negotiations = campusState.negotiations.map((n) =>
+          n.id === order.negotiationId ? { ...n, purchasedTxId: undefined } : n
+        );
+      }
+      if (order.actionType === 'Purchase' || order.actionType === 'Rent') {
         campusState.resources = campusState.resources.map((r) =>
           r.id === order.resourceId
             ? {
                 ...r,
-                quantity: r.quantity + 1,
-                status: r.status === 'Reserved' || r.status === 'Sold' ? 'Available' : r.status,
+                quantity: Math.max(1, r.quantity),
+                status: r.status === 'Reserved' ? 'Available' : r.status,
+                reservedByEmail: undefined,
+                reservedByName: undefined,
+                reservedAtMs: undefined,
+                reservedTxId: undefined,
+                reservedOrderId: undefined,
               }
             : r
         );
@@ -2599,7 +2873,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         actorName: buyer.name,
         actorDept: buyer.department,
         target: order.resourceName,
-        detail: `Cancelled handover order (${order.actionType} · ₹${order.amountInr}).`,
+        detail: `Cancelled reservation order (${order.actionType} · ₹${order.amountInr}).`,
         ip: extractClientIp(req),
         deviceLabel: extractDeviceLabel(req),
       });
@@ -2608,6 +2882,295 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       broadcastUpdate('resources');
     }
     return res.json({ ok: true, order, state: buildScopedStateForUser(buyer) });
+  });
+
+  // --- Seller-Only Handover Confirmation, Rejection, & Rental Return (Strictly 403 for non-seller) ---
+  app.post('/api/transactions/:id/confirm-handover', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const tx = campusState.transactions.find((t) => t.id === req.params.id);
+    if (!tx) return res.status(404).json({ ok: false, error: 'Transaction not found.' });
+
+    const isSeller =
+      tx.sellerId === user.id ||
+      (Boolean(tx.sellerEmail) && tx.sellerEmail!.toLowerCase() === user.email.toLowerCase());
+    if (!isSeller) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Forbidden: Only this listing seller can confirm physical handover.',
+      });
+    }
+    if (tx.handoverStatus === 'Completed' || tx.handoverStatus === 'Rented') {
+      return res.status(409).json({ ok: false, error: 'Handover has already been confirmed.' });
+    }
+    if (tx.handoverStatus === 'Cancelled' || tx.handoverStatus === 'Returned') {
+      return res.status(409).json({ ok: false, error: 'This transaction is already closed or cancelled.' });
+    }
+
+    const now = Date.now();
+    if (tx.type === 'Purchase') {
+      campusState.transactions = campusState.transactions.map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              handoverStatus: 'Completed',
+              status: 'Sold & Handed Over',
+            }
+          : t
+      );
+      campusState.resources = campusState.resources.map((r) =>
+        r.id === tx.resourceId
+          ? {
+              ...r,
+              status: 'Sold',
+              quantity: 0,
+              reservedByEmail: undefined,
+              reservedByName: undefined,
+              reservedAtMs: undefined,
+              reservedTxId: undefined,
+              reservedOrderId: undefined,
+            }
+          : r
+      );
+      awardGreenPoints(tx.buyerEmail, 25);
+      awardGreenPoints(tx.sellerEmail, 25);
+      pushNotification(
+        `${user.name} confirmed physical handover for "${tx.resourceName}". Purchase marked as Sold!`,
+        tx.buyerEmail
+      );
+      logSiteActivity({
+        action: 'payment',
+        actorEmail: user.email,
+        actorName: user.name,
+        actorDept: user.department,
+        target: tx.resourceName,
+        detail: `Seller confirmed purchase handover & marked "${tx.resourceName}" as Sold.`,
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
+    } else if (tx.type === 'Rent') {
+      const rentalDays = Math.max(1, Number(tx.rentalDays) || 7);
+      const dueAtMs = now + rentalDays * 86_400_000;
+      const dueDateIso = new Date(dueAtMs).toISOString().slice(0, 10);
+      const dueDisplay = formatDueStamp(dueAtMs);
+
+      campusState.transactions = campusState.transactions.map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              handoverStatus: 'Rented',
+              borrowStatus: 'Borrowed',
+              rentalDays,
+              rentDuration: `${rentalDays} Day(s)`,
+              rentalStartMs: now,
+              rentalDueAtMs: dueAtMs,
+              returnDate: dueDateIso,
+              status: `Rented · Due ${dueDisplay}`,
+            }
+          : t
+      );
+      campusState.resources = campusState.resources.map((r) =>
+        r.id === tx.resourceId
+          ? {
+              ...r,
+              status: 'Rented',
+              rentedDueAtMs: dueAtMs,
+              reservedByEmail: undefined,
+              reservedByName: undefined,
+              reservedAtMs: undefined,
+              reservedTxId: undefined,
+              reservedOrderId: undefined,
+            }
+          : r
+      );
+      awardGreenPoints(tx.buyerEmail, 25);
+      awardGreenPoints(tx.sellerEmail, 25);
+      pushNotification(
+        `${user.name} confirmed rental handover for "${tx.resourceName}" (${rentalDays} day(s)). Due back by ${dueDisplay}.`,
+        tx.buyerEmail
+      );
+      logSiteActivity({
+        action: 'payment',
+        actorEmail: user.email,
+        actorName: user.name,
+        actorDept: user.department,
+        target: tx.resourceName,
+        detail: `Seller confirmed rental handover (${rentalDays} day(s), due ${dueDisplay}).`,
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
+    } else {
+      return res.status(400).json({ ok: false, error: 'Unsupported handover type.' });
+    }
+
+    persistState();
+    broadcastUpdate('orders', [tx.buyerEmail || '', tx.sellerEmail || '']);
+    broadcastUpdate('resources');
+    return res.json({ ok: true, state: buildScopedStateForUser(user) });
+  });
+
+  app.post('/api/transactions/:id/reject-handover', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const tx = campusState.transactions.find((t) => t.id === req.params.id);
+    if (!tx) return res.status(404).json({ ok: false, error: 'Transaction not found.' });
+
+    const isSeller =
+      tx.sellerId === user.id ||
+      (Boolean(tx.sellerEmail) && tx.sellerEmail!.toLowerCase() === user.email.toLowerCase());
+    if (!isSeller) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Forbidden: Only this listing seller can reject or cancel this reservation.',
+      });
+    }
+    if (tx.handoverStatus === 'Completed' || tx.handoverStatus === 'Rented' || tx.handoverStatus === 'Returned') {
+      return res.status(409).json({
+        ok: false,
+        error: 'Cannot reject after handover is already completed.',
+      });
+    }
+    if (tx.handoverStatus === 'Cancelled') {
+      return res.status(409).json({ ok: false, error: 'Reservation is already cancelled.' });
+    }
+
+    campusState.transactions = campusState.transactions.map((t) =>
+      t.id === tx.id
+        ? {
+            ...t,
+            handoverStatus: 'Cancelled',
+            paymentStatus: 'Cancelled',
+            settlementStatus: 'Cancelled',
+            status: 'Rejected / Cancelled by Seller',
+            borrowStatus: t.type === 'Rent' ? 'Returned' : t.borrowStatus,
+          }
+        : t
+    );
+
+    if (tx.paymentOrderId) {
+      campusState.paymentOrders = campusState.paymentOrders.map((o) =>
+        o.id === tx.paymentOrderId
+          ? {
+              ...o,
+              status: 'Cancelled',
+              settlementStatus: 'Cancelled',
+              failureReason: 'Rejected / cancelled by seller.',
+            }
+          : o
+      );
+    }
+
+    if (tx.negotiationId) {
+      campusState.negotiations = campusState.negotiations.map((n) =>
+        n.id === tx.negotiationId ? { ...n, purchasedTxId: undefined } : n
+      );
+    }
+
+    campusState.resources = campusState.resources.map((r) =>
+      r.id === tx.resourceId
+        ? {
+            ...r,
+            status: 'Available',
+            quantity: Math.max(1, r.quantity),
+            reservedByEmail: undefined,
+            reservedByName: undefined,
+            reservedAtMs: undefined,
+            reservedTxId: undefined,
+            reservedOrderId: undefined,
+            rentedDueAtMs: undefined,
+          }
+        : r
+    );
+
+    pushNotification(
+      `${user.name} cancelled / rejected the reservation for "${tx.resourceName}". The item is Available again.`,
+      tx.buyerEmail
+    );
+    logSiteActivity({
+      action: 'payment',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: tx.resourceName,
+      detail: `Seller rejected / cancelled pending handover for "${tx.resourceName}" — restored to Available.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+
+    persistState();
+    broadcastUpdate('orders', [tx.buyerEmail || '', tx.sellerEmail || '']);
+    broadcastUpdate('resources');
+    return res.json({ ok: true, state: buildScopedStateForUser(user) });
+  });
+
+  app.post('/api/transactions/:id/confirm-return', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const tx = campusState.transactions.find((t) => t.id === req.params.id);
+    if (!tx) return res.status(404).json({ ok: false, error: 'Transaction not found.' });
+
+    const isSeller =
+      tx.sellerId === user.id ||
+      (Boolean(tx.sellerEmail) && tx.sellerEmail!.toLowerCase() === user.email.toLowerCase());
+    if (!isSeller) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Forbidden: Only this listing seller can confirm return.',
+      });
+    }
+    if (tx.type !== 'Rent' && tx.type !== 'Borrow') {
+      return res.status(400).json({ ok: false, error: 'Return confirmation only applies to rented or borrowed items.' });
+    }
+    if (tx.handoverStatus === 'Returned') {
+      return res.status(409).json({ ok: false, error: 'Return has already been confirmed.' });
+    }
+
+    campusState.transactions = campusState.transactions.map((t) =>
+      t.id === tx.id
+        ? {
+            ...t,
+            handoverStatus: 'Returned',
+            borrowStatus: 'Returned',
+            status:
+              t.damageFineStatus === 'Fine Charged'
+                ? t.status
+                : 'Returned Clean to Owner',
+          }
+        : t
+    );
+
+    campusState.resources = campusState.resources.map((r) =>
+      r.id === tx.resourceId
+        ? {
+            ...r,
+            status: 'Available',
+            quantity: Math.max(1, r.quantity),
+            rentedDueAtMs: undefined,
+            reservedByEmail: undefined,
+            reservedByName: undefined,
+            reservedAtMs: undefined,
+            reservedTxId: undefined,
+            reservedOrderId: undefined,
+          }
+        : r
+    );
+
+    pushNotification(
+      `${user.name} confirmed return of "${tx.resourceName}". Listing is Available again.`,
+      tx.buyerEmail
+    );
+    logSiteActivity({
+      action: 'borrow_request',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: tx.resourceName,
+      detail: `Seller confirmed return of rented "${tx.resourceName}" — restored to Available.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+
+    persistState();
+    broadcastUpdate('orders', [tx.buyerEmail || '', tx.sellerEmail || '']);
+    broadcastUpdate('resources');
+    return res.json({ ok: true, state: buildScopedStateForUser(user) });
   });
 
   // --- Non-Paid Campus Transactions (Donate, Borrow, Exchange) & Return Lifecycle ---
@@ -2623,7 +3186,13 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     if (!resource) {
       return res.status(404).json({ ok: false, error: 'Resource not found.' });
     }
-    if (resource.status === 'Sold' || resource.status === 'Paused' || resource.status === 'Reserved' || resource.quantity <= 0) {
+    if (
+      resource.status === 'Sold' ||
+      resource.status === 'Paused' ||
+      resource.status === 'Reserved' ||
+      resource.status === 'Rented' ||
+      resource.quantity <= 0
+    ) {
       return res.status(400).json({ ok: false, error: 'This resource is not currently available.' });
     }
     if (

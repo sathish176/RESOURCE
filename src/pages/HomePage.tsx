@@ -98,6 +98,8 @@ export default function HomePage({
 }) {
   const {
     user,
+    isMainCreator,
+    publicMetrics,
     resources,
     requests,
     categories,
@@ -423,31 +425,62 @@ export default function HomePage({
         </div>
       </section>
 
-      {/* D. LIVE CAMPUS STRIP (Exact PSG iTech Counts) */}
+      {/* D. LIVE CAMPUS STRIP (Exact Live PSG iTech Metrics · Refreshed Every 10s) */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mb-16">
-        <div className="glass-card-strong rounded-3xl p-6 grid grid-cols-2 md:grid-cols-4 gap-6 text-center relative">
+        <div className="glass-card-strong rounded-3xl p-6 space-y-4 relative">
           <span className="absolute -top-3 right-6 px-3 py-0.5 rounded-full bg-[#0D0B21] border border-teal-400/40 text-[11px] text-teal-200 font-semibold">
             Live PSG iTech Campus Metrics
           </span>
-          {[
-            { label: 'Active Catalog Listings', value: resources.length, suffix: '', sub: 'Shared across all 10 depts' },
-            {
-              label: 'Logged-In PSG iTech Members',
-              value: loggedInMembersCount,
-              suffix: '',
-              sub: `${totalRegisteredUsers} registered @psgitech.ac.in`,
-            },
-            { label: 'Departments Participating', value: 10, suffix: ' / 10', sub: 'Campus-wide ecosystem' },
-            { label: 'Campus Orders & Handovers', value: transactions.length, suffix: '', sub: 'Real-time synced' },
-          ].map((stat) => (
-            <div key={stat.label}>
-              <p className="text-2xl sm:text-3xl font-black gradient-text">
-                <AnimatedCounter target={stat.value} suffix={stat.suffix} />
-              </p>
-              <p className="text-xs sm:text-sm text-slate-300 mt-1 font-medium">{stat.label}</p>
-              <p className="text-[11px] text-teal-300/80 mt-0.5 font-mono-num">{stat.sub}</p>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-6 text-center">
+            {[
+              {
+                label: 'Online Now',
+                value: publicMetrics.onlineNowUsers ?? loggedInMembersCount,
+                suffix: '',
+                sub: 'Active within last 90s (unique users)',
+              },
+              {
+                label: 'Total Registered Users',
+                value: publicMetrics.totalRegisteredUsers ?? totalRegisteredUsers,
+                suffix: '',
+                sub: 'Verified @psgitech.ac.in accounts',
+              },
+              {
+                label: 'Signed In Today',
+                value: publicMetrics.signedInTodayUsers ?? 0,
+                suffix: '',
+                sub: 'Unique campus members today',
+              },
+              {
+                label: 'Active Catalog Listings',
+                value: resources.length,
+                suffix: '',
+                sub: `${transactions.length} total campus orders`,
+              },
+            ].map((stat) => (
+              <div key={stat.label}>
+                <p className="text-2xl sm:text-3xl font-black gradient-text">
+                  <AnimatedCounter target={stat.value} suffix={stat.suffix} />
+                </p>
+                <p className="text-xs sm:text-sm text-slate-300 mt-1 font-medium">{stat.label}</p>
+                <p className="text-[11px] text-teal-300/80 mt-0.5 font-mono-num">{stat.sub}</p>
+              </div>
+            ))}
+          </div>
+
+          {isMainCreator && publicMetrics.onlineUsers && publicMetrics.onlineUsers.length > 0 && (
+            <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-center gap-2 text-xs">
+              <span className="text-amber-300 font-bold">Main Creator View · Online Now:</span>
+              {publicMetrics.onlineUsers.map((u) => (
+                <span
+                  key={u.email}
+                  className="px-2.5 py-0.5 rounded-full bg-teal-500/15 border border-teal-400/35 text-teal-200 font-medium"
+                >
+                  {u.name} ({u.department})
+                </span>
+              ))}
             </div>
-          ))}
+          )}
         </div>
       </section>
 

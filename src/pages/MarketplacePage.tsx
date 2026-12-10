@@ -307,6 +307,8 @@ export default function MarketplacePage({
           <select value={availability} onChange={(e) => setAvailability(e.target.value)} className="px-3 py-2 rounded-xl bg-[#0A081C] border border-white/10 text-xs text-slate-200">
             <option value="All">Any Status</option>
             <option value="Available">Available</option>
+            <option value="Reserved">Reserved / Pending handover</option>
+            <option value="Rented">Rented</option>
             <option value="Sold">Sold</option>
             <option value="Paused">Paused</option>
             <option value="Completed">Completed</option>
@@ -417,6 +419,10 @@ export default function MarketplacePage({
                 <span className="text-lg font-black text-white font-mono-num">
                   {item.status === 'Sold' ? (
                     <span className="text-rose-400">SOLD</span>
+                  ) : item.status === 'Reserved' ? (
+                    <span className="text-amber-300 text-xs">Reserved / Pending handover</span>
+                  ) : item.status === 'Rented' ? (
+                    <span className="text-cyan-300 text-xs">Rented</span>
                   ) : item.price === 0 ? (
                     'FREE'
                   ) : item.action === 'Rent' ? (
@@ -430,7 +436,13 @@ export default function MarketplacePage({
                   onClick={() => onSelectResource(item)}
                   className="px-4 py-2 rounded-xl gradient-btn text-xs font-bold text-white whitespace-nowrap"
                 >
-                  {item.status === 'Sold' ? 'Sold · Reviews' : 'View Details'}
+                  {item.status === 'Sold'
+                    ? 'Sold · Reviews'
+                    : item.status === 'Reserved'
+                    ? 'Reserved · Details'
+                    : item.status === 'Rented'
+                    ? 'Rented · Details'
+                    : 'View Details'}
                 </button>
               </div>
             </div>

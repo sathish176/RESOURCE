@@ -29,11 +29,12 @@ interface ResourceDetailModalProps {
   onClose: () => void;
 }
 
-const RENT_PERIODS = [
-  { label: '1 Week (7 Days)', weeks: 1 },
-  { label: '2 Weeks (14 Days)', weeks: 2 },
-  { label: '1 Month (4 Weeks)', weeks: 4 },
-  { label: '1 Semester (12 Weeks)', weeks: 12 },
+const RENT_DAY_PRESETS = [
+  { label: '1 Day', days: 1 },
+  { label: '3 Days', days: 3 },
+  { label: '7 Days (1 Wk)', days: 7 },
+  { label: '14 Days (2 Wks)', days: 14 },
+  { label: '30 Days (1 Mo)', days: 30 },
 ];
 
 export default function ResourceDetailModal({ item, onClose }: ResourceDetailModalProps) {
@@ -64,7 +65,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
   const [negPrice, setNegPrice] = useState<number>(0);
   const [negNote, setNegNote] = useState('');
   const [buyerCounterPrice, setBuyerCounterPrice] = useState<string>('');
-  const [selectedWeeks, setSelectedWeeks] = useState<number>(1);
+  const [selectedDays, setSelectedDays] = useState<number>(7);
   const [rentMutualNote, setRentMutualNote] = useState('');
   const [rentReturnDate, setRentReturnDate] = useState('');
   const [damageFineAgreed, setDamageFineAgreed] = useState(true);
@@ -84,7 +85,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
       setNegPrice(item.price > 0 ? Math.max(1, Math.round(item.price * 0.85)) : 0);
       setNegNote('');
       setBuyerCounterPrice('');
-      setSelectedWeeks(1);
+      setSelectedDays(item.rentPeriodUnit === 'month' ? 30 : 7);
       setRentMutualNote('');
       setRentReturnDate('');
       setDamageFineAgreed(true);
@@ -99,6 +100,10 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
   if (!liveItem) return null;
 
   const isSold = liveItem.status === 'Sold';
+  const isReserved = liveItem.status === 'Reserved';
+  const isRented = liveItem.status === 'Rented';
+  const isPaused = liveItem.status === 'Paused';
+  const isUnavailable = isSold || isReserved || isRented || isPaused || liveItem.quantity <= 0;
   const isOwner = Boolean(
     user &&
       (liveItem.sellerId === user.id ||
@@ -114,10 +119,15 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
     ...(liveItem.videos || []).map((src) => ({ type: 'video' as const, src })),
   ];
   const activeMedia = mediaList[activeMediaIdx] || mediaList[0];
-  const rentPeriod = RENT_PERIODS.find((p) => p.weeks === selectedWeeks) || RENT_PERIODS[0];
-  const totalRentCost = liveItem.action === 'Rent' ? liveItem.price * rentPeriod.weeks : 0;
+
+  const cleanDays = Math.max(1, Math.min(365, Math.floor(Number(selectedDays) || 1)));
+  const calcRentalTotal = (unitPrice: number) => {
+    const perDay = liveItem.rentPeriodUnit === 'month' ? unitPrice / 30 : unitPrice / 7;
+    return Math.max(1, Math.round(perDay * cleanDays));
+  };
+  const totalRentCost = liveItem.action === 'Rent' ? calcRentalTotal(liveItem.price) : 0;
   const damageFineAmount = liveItem.damageFineAmount || 300;
-  const needsPayment = !isSold && (liveItem.action === 'Sell' || liveItem.action === 'Rent') && liveItem.price > 0;
+  const needsPayment = !isUnavailable && (liveItem.action === 'Sell' || liveItem.action === 'Rent') && liveItem.price > 0;
 
   // Buyer's active negotiation for this listing
   const myNegotiation = user
@@ -133,9 +143,9 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
     myNegotiation?.status === 'Accepted' && myNegotiation.agreedPrice ? myNegotiation.id : undefined;
   const effectiveUnitPrice = acceptedNegotiationId ? myNegotiation!.agreedPrice! : liveItem.price;
   const effectiveCheckoutAmount =
-    liveItem.action === 'Rent' ? effectiveUnitPrice * rentPeriod.weeks : effectiveUnitPrice;
+    liveItem.action === 'Rent' ? calcRentalTotal(effectiveUnitPrice) : effectiveUnitPrice;
   const listedCheckoutAmount =
-    liveItem.action === 'Rent' ? liveItem.price * rentPeriod.weeks : liveItem.price;
+    liveItem.action === 'Rent' ? calcRentalTotal(liveItem.price) : liveItem.price;
 
   const openCheckoutWithValidation = (amountInr: number, negotiationId?: string) => {
     if (liveItem.action === 'Rent' && !damageFineAgreed) {
@@ -153,7 +163,8 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
       amountInr,
       paymentMethod: liveItem.action === 'Rent' ? 'Mutual Deal (Settle with Owner)' : 'Cash on Campus Handover',
       negotiationId,
-      rentWeeks: liveItem.action === 'Rent' ? rentPeriod.weeks : undefined,
+      rentalDays: liveItem.action === 'Rent' ? cleanDays : undefined,
+      rentWeeks: liveItem.action === 'Rent' ? Math.max(1, Math.round((cleanDays / 7) * 10) / 10) : undefined,
       rentReturnDate: liveItem.action === 'Rent' && rentReturnDate ? rentReturnDate : undefined,
       rentMutualNote: liveItem.action === 'Rent' && rentMutualNote.trim() ? rentMutualNote.trim() : undefined,
       buyerPhone: buyerPhone.trim(),
@@ -242,11 +253,19 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                   <span className="text-sm font-semibold">{liveItem.name}</span>
                 </div>
               )}
-              {isSold && (
+              {isSold ? (
                 <div className="absolute top-3 left-3 px-3.5 py-1 rounded-full bg-rose-600 text-white text-xs font-black tracking-wider uppercase shadow-lg">
                   SOLD OUT
                 </div>
-              )}
+              ) : isReserved ? (
+                <div className="absolute top-3 left-3 px-3.5 py-1 rounded-full bg-amber-500 text-slate-950 text-xs font-black tracking-wide shadow-lg">
+                  Reserved / Pending handover
+                </div>
+              ) : isRented ? (
+                <div className="absolute top-3 left-3 px-3.5 py-1 rounded-full bg-cyan-500 text-slate-950 text-xs font-black tracking-wide shadow-lg">
+                  Rented Out
+                </div>
+              ) : null}
             </div>
             {mediaList.length > 1 && (
               <div className="flex flex-wrap gap-2">
@@ -370,6 +389,49 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
               </div>
             )}
 
+            {isReserved && (
+              <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-xs text-amber-100 flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 font-semibold">
+                  <CalendarClock className="w-4 h-4 shrink-0 text-amber-300" />
+                  Reserved / Pending handover — locked while buyer &amp; seller complete in-person campus handover.
+                </span>
+                {isOwner && (
+                  <Link
+                    to="/dashboard"
+                    onClick={onClose}
+                    className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-bold shrink-0"
+                  >
+                    Manage Handover
+                  </Link>
+                )}
+              </div>
+            )}
+
+            {isRented && (
+              <div className="p-3 rounded-2xl bg-cyan-500/15 border border-cyan-400/40 text-xs text-cyan-100 flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 font-semibold">
+                  <CalendarClock className="w-4 h-4 shrink-0 text-cyan-300" />
+                  Currently Rented
+                  {liveItem.rentedDueAtMs
+                    ? ` · Due back ${new Date(liveItem.rentedDueAtMs).toLocaleString('en-IN', {
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      })}`
+                    : ''}
+                  .
+                </span>
+                {isOwner && (
+                  <Link
+                    to="/dashboard"
+                    onClick={onClose}
+                    className="px-2.5 py-1 rounded-lg bg-cyan-400 text-slate-950 font-bold shrink-0"
+                  >
+                    Confirm Return
+                  </Link>
+                )}
+              </div>
+            )}
+
             {/* Price / Rent Summary */}
             <div className="p-4 rounded-2xl bg-[#0A081C] border border-purple-500/25 flex items-center justify-between gap-3">
               <div>
@@ -404,7 +466,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
             </div>
 
             {/* Active Negotiation Box for Current Buyer */}
-            {myNegotiation && !isOwner && !isSold && (
+            {myNegotiation && !isOwner && !isUnavailable && (
               <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-400/35 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-amber-200 flex items-center gap-1.5">
@@ -488,16 +550,16 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                     onClick={() =>
                       openCheckoutWithValidation(
                         liveItem.action === 'Rent'
-                          ? myNegotiation.agreedPrice! * rentPeriod.weeks
+                          ? calcRentalTotal(myNegotiation.agreedPrice!)
                           : myNegotiation.agreedPrice!,
                         myNegotiation.id
                       )
                     }
                     className="w-full py-2.5 rounded-xl gradient-btn text-white font-bold"
                   >
-                    Buy Now at Agreed Price ₹
+                    {liveItem.action === 'Rent' ? 'Reserve Rental' : 'Buy Now'} at Agreed Price ₹
                     {(liveItem.action === 'Rent'
-                      ? myNegotiation.agreedPrice * rentPeriod.weeks
+                      ? calcRentalTotal(myNegotiation.agreedPrice)
                       : myNegotiation.agreedPrice
                     ).toLocaleString('en-IN')}
                   </button>
@@ -505,25 +567,25 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
               </div>
             )}
 
-            {/* Mutual Rent Deal & Return Damage Policy */}
-            {!isSold && liveItem.action === 'Rent' && (
+            {/* Mutual Rent Deal & Return Damage Policy (Days Selector) */}
+            {!isUnavailable && liveItem.action === 'Rent' && (
               <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-400/30 space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="font-bold text-amber-200 flex items-center gap-1.5">
-                    <CalendarClock className="w-4 h-4" /> Mutual Rental Deal (Buyer ↔ Owner)
+                    <CalendarClock className="w-4 h-4" /> Select Rental Duration (Days) · Buyer ↔ Owner
                   </p>
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-100 font-semibold">
                     Deal Mutually with {liveItem.sellerName}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {RENT_PERIODS.map((p) => (
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
+                  {RENT_DAY_PRESETS.map((p) => (
                     <button
                       type="button"
-                      key={p.weeks}
-                      onClick={() => setSelectedWeeks(p.weeks)}
-                      className={`py-2 px-2.5 rounded-xl border text-left transition ${
-                        selectedWeeks === p.weeks
+                      key={p.days}
+                      onClick={() => setSelectedDays(p.days)}
+                      className={`py-2 px-2 rounded-xl border text-center transition text-[11px] ${
+                        cleanDays === p.days
                           ? 'bg-amber-400 text-slate-950 font-bold border-amber-300'
                           : 'bg-[#0A081C] border-white/10 text-slate-200 hover:border-amber-400/50'
                       }`}
@@ -532,7 +594,18 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                     </button>
                   ))}
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="text-[10px] text-amber-200 block mb-1">Custom Days (1–365)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={selectedDays}
+                      onChange={(e) => setSelectedDays(Math.max(1, Math.min(365, Number(e.target.value) || 1)))}
+                      className="w-full px-2.5 py-1.5 rounded-xl bg-[#0A081C] border border-amber-400/35 text-white text-xs font-mono-num"
+                    />
+                  </div>
                   <div>
                     <label className="text-[10px] text-amber-200 block mb-1">Agreed Return Date (Optional)</label>
                     <input
@@ -547,13 +620,13 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                     <input
                       value={rentMutualNote}
                       onChange={(e) => setRentMutualNote(e.target.value)}
-                      placeholder="e.g. Mutually agreed handover near Lab Block"
+                      placeholder="e.g. Lab Block pickup"
                       className="w-full px-2.5 py-1.5 rounded-xl bg-[#0A081C] border border-white/15 text-white text-xs"
                     />
                   </div>
                 </div>
                 <div className="flex justify-between items-center pt-1 font-mono-num text-amber-100">
-                  <span>Total Rent ({rentPeriod.label}):</span>
+                  <span>Total Rent ({cleanDays} Day{cleanDays === 1 ? '' : 's'}):</span>
                   <strong>
                     ₹{totalRentCost.toLocaleString('en-IN')} (+ ₹{liveItem.deposit || 0} refundable deposit)
                   </strong>
@@ -596,7 +669,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
               </div>
             )}
 
-            {!isSold && liveItem.action === 'Exchange' && (
+            {!isUnavailable && liveItem.action === 'Exchange' && (
               <div className="space-y-2">
                 <p className="text-xs text-pink-200">
                   <strong>Looking to swap for:</strong> {liveItem.exchangeFor || 'Open to cross-department offers'}
@@ -622,7 +695,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
             </div>
 
             {/* Contact Inputs ONLY shown inline for non-paid Borrow/Donate/Exchange if missing on profile */}
-            {!isSold && !isOwner && !needsPayment && (!user?.phone || !user?.whatsapp) && (
+            {!isUnavailable && !isOwner && !needsPayment && (!user?.phone || !user?.whatsapp) && (
               <div className="p-3 rounded-2xl bg-[#0A081C] border border-purple-500/20 space-y-2 text-xs">
                 <p className="font-semibold text-purple-200">
                   Your Contact Numbers (Shared with {liveItem.sellerName} to coordinate pickup)
@@ -651,12 +724,18 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
               {!isOwner && (
                 <button
                   type="button"
-                  disabled={isSold || submittingNonPay}
+                  disabled={isUnavailable || submittingNonPay}
                   onClick={() => void handlePrimaryAction()}
                   className="flex-1 min-w-[200px] py-3.5 px-4 rounded-xl gradient-btn font-bold text-sm text-white disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   {isSold
                     ? 'Product Sold Out'
+                    : isReserved
+                    ? 'Reserved / Pending handover'
+                    : isRented
+                    ? 'Currently Rented'
+                    : isPaused
+                    ? 'Listing Paused'
                     : submittingNonPay
                     ? 'Submitting...'
                     : liveItem.action === 'Sell'
@@ -664,7 +743,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                         acceptedNegotiationId ? ' (Agreed Price)' : ''
                       }`
                     : liveItem.action === 'Rent'
-                    ? `Rent Now ₹${effectiveCheckoutAmount.toLocaleString('en-IN')} (${rentPeriod.weeks}w)`
+                    ? `Rent Now ₹${effectiveCheckoutAmount.toLocaleString('en-IN')} (${cleanDays}d)`
                     : liveItem.action === 'Donate'
                     ? 'Request Free Donation'
                     : liveItem.action === 'Borrow'
@@ -672,7 +751,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                     : 'Propose Exchange Swap'}
                 </button>
               )}
-              {!isSold && !isOwner && (liveItem.action === 'Sell' || liveItem.action === 'Rent') && (
+              {!isUnavailable && !isOwner && (liveItem.action === 'Sell' || liveItem.action === 'Rent') && (
                 <button
                   type="button"
                   onClick={() => setNegOpen(!negOpen)}
@@ -690,7 +769,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
                   <Pencil className="w-3.5 h-3.5" /> Edit Listing
                 </Link>
               )}
-              {isOwner && !isSold && (
+              {isOwner && !isUnavailable && (
                 <button
                   type="button"
                   onClick={() => void updateResourceStatus(liveItem.id, 'Sold')}
@@ -702,7 +781,7 @@ export default function ResourceDetailModal({ item, onClose }: ResourceDetailMod
             </div>
 
             {/* Price Negotiation Panel */}
-            {negOpen && !isSold && !isOwner && (
+            {negOpen && !isUnavailable && !isOwner && (
               <form
                 onSubmit={(e) => void handleNegotiateSubmit(e)}
                 className="p-3.5 rounded-2xl bg-[#0A081C] border border-teal-400/35 space-y-2.5 text-xs"

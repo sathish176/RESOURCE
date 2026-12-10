@@ -88,6 +88,7 @@ export default function PaymentCheckoutModal({
       paymentMethod: selectedMethod,
       negotiationId: request.negotiationId,
       fineTxId: request.fineTxId,
+      rentalDays: request.rentalDays,
       rentWeeks: request.rentWeeks,
       rentReturnDate: request.rentReturnDate,
       rentMutualNote: request.rentMutualNote,
@@ -152,8 +153,10 @@ export default function PaymentCheckoutModal({
                 Listed ₹{request.listedPriceInr.toLocaleString('en-IN')}
               </p>
             )}
-            {request.rentWeeks && (
-              <p className="text-[11px] text-amber-300 mt-0.5">Duration: {request.rentWeeks} Week(s)</p>
+            {(request.rentalDays || request.rentWeeks) && (
+              <p className="text-[11px] text-amber-300 mt-0.5">
+                Duration: {request.rentalDays ? `${request.rentalDays} Day(s)` : `${request.rentWeeks} Week(s)`}
+              </p>
             )}
           </div>
           <p className="text-2xl font-black text-teal-300 font-mono-num">
@@ -252,11 +255,22 @@ export default function PaymentCheckoutModal({
         ) : (
           <div className="p-5 rounded-2xl bg-teal-500/15 border border-teal-400/40 text-center space-y-3">
             <CheckCircle2 className="w-10 h-10 text-teal-300 mx-auto" />
-            <h3 className="text-lg font-black text-white">Campus Handover Confirmed!</h3>
+            <h3 className="text-lg font-black text-white">
+              {request.actionType === 'Fine' ? 'Damage Fine Settled!' : 'Reserved / Pending Handover!'}
+            </h3>
             <p className="text-xs text-slate-200 leading-relaxed">
-              Your {request.actionType.toLowerCase()} for <strong>{request.resourceName}</strong> is confirmed under{' '}
-              <strong>{selectedMethod}</strong>. Contact <strong>{sellerName}</strong> via Phone/WhatsApp in your
-              Dashboard to meet on campus.
+              {request.actionType === 'Fine' ? (
+                <>
+                  Your settlement for <strong>{request.resourceName}</strong> is recorded under{' '}
+                  <strong>{selectedMethod}</strong>.
+                </>
+              ) : (
+                <>
+                  <strong>{request.resourceName}</strong> is now reserved for you under{' '}
+                  <strong>{selectedMethod}</strong>. Meet <strong>{sellerName}</strong> on campus (Phone/WhatsApp in
+                  your Dashboard) — the seller will press <strong>Confirm Handover</strong> once handed over in person.
+                </>
+              )}
             </p>
             {activeOrder && (
               <div className="p-2.5 rounded-xl bg-black/35 text-[11px] font-mono-num text-slate-300 space-y-0.5">
