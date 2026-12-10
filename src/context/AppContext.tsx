@@ -227,6 +227,20 @@ interface AppContextValue {
   addReport: (target: string, reason: string) => Promise<void>;
   resolveReport: (id: string) => Promise<void>;
   addCategory: (name: string) => Promise<void>;
+  deleteCategory: (name: string) => Promise<void>;
+  editPost: (postId: string, updates: { title: string; body: string; channel?: string }) => Promise<boolean>;
+  deletePost: (postId: string) => Promise<boolean>;
+  deleteComment: (postId: string, commentId: string) => Promise<boolean>;
+  toggleBanUser: (email: string, banned: boolean, banReason?: string) => Promise<boolean>;
+  deleteUserAccount: (email: string) => Promise<boolean>;
+  adminUpdateTransaction: (
+    txId: string,
+    updates: { status?: string; borrowStatus?: BorrowLifecycleStatus; damageFineStatus?: CampusTransaction['damageFineStatus']; note?: string }
+  ) => Promise<boolean>;
+  adminUpdateMediation: (
+    caseId: string,
+    updates: { status?: MediationCase['status']; agreedFineAmount?: number; note?: string }
+  ) => Promise<boolean>;
   updateAccountDetails: (
     targetEmail: string,
     updates: Partial<{
@@ -1339,7 +1353,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!requireMainCreator()) return;
     try {
       const res = await apiFetch(`/api/reports/${encodeURIComponent(id)}/resolve`, { method: 'POST' });
-      if (res.ok) showToast('Report marked resolved.');
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (res.ok && data?.ok) {
+        if (data.state) applyServerState(data.state);
+        showToast('Report marked resolved.');
+      } else {
+        showToast(data?.error || 'Could not resolve report.', 'error');
+      }
     } catch {
       showToast('Could not resolve report.', 'error');
     }
@@ -1354,13 +1374,186 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ name: trimmed }),
       });
-      const data = await readJsonSafe<{ state?: ScopedServerState }>(res);
+      const data = await readJsonSafe<{ error?: string; state?: ScopedServerState }>(res);
       if (res.ok && data?.state) {
         applyServerState(data.state);
         showToast(`Added category "${trimmed}".`);
+      } else {
+        showToast(data?.error || 'Could not add category.', 'error');
       }
     } catch {
       showToast('Could not add category.', 'error');
+    }
+  };
+
+  const deleteCategory = async (name: string) => {
+    if (!requireMainCreator()) return;
+    try {
+      const res = await apiFetch(`/api/categories/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (res.ok && data?.ok) {
+        if (data.state) applyServerState(data.state);
+        showToast(`Removed category "${name}".`);
+      } else {
+        showToast(data?.error || 'Could not delete category.', 'error');
+      }
+    } catch {
+      showToast('Could not delete category.', 'error');
+    }
+  };
+
+  const editPost = async (
+    postId: string,
+    updates: { title: string; body: string; channel?: string }
+  ): Promise<boolean> => {
+    if (!requireMainCreator()) return false;
+    try {
+      const res = await apiFetch(`/api/posts/${encodeURIComponent(postId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(updates),
+      });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not update post.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Post updated by Main Creator.');
+      return true;
+    } catch {
+      showToast('Could not update post.', 'error');
+      return false;
+    }
+  };
+
+  const deletePost = async (postId: string): Promise<boolean> => {
+    if (!requireMainCreator()) return false;
+    try {
+      const res = await apiFetch(`/api/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not delete post.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Post deleted by Main Creator.');
+      return true;
+    } catch {
+      showToast('Could not delete post.', 'error');
+      return false;
+    }
+  };
+
+  const deleteComment = async (postId: string, commentId: string): Promise<boolean> => {
+    if (!requireMainCreator()) return false;
+    try {
+      const res = await apiFetch(
+        `/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`,
+        { method: 'DELETE' }
+      );
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not delete comment.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Comment removed by Main Creator.');
+      return true;
+    } catch {
+      showToast('Could not delete comment.', 'error');
+      return false;
+    }
+  };
+
+  const toggleBanUser = async (email: string, banned: boolean, banReason?: string): Promise<boolean> => {
+    if (!requireMainCreator()) return false;
+    try {
+      const res = await apiFetch(`/api/admin/users/${encodeURIComponent(email)}/ban`, {
+        method: 'POST',
+        body: JSON.stringify({ banned, banReason }),
+      });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not update ban status.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast(banned ? `Suspended account ${email}.` : `Restored account ${email}.`);
+      return true;
+    } catch {
+      showToast('Could not update ban status.', 'error');
+      return false;
+    }
+  };
+
+  const deleteUserAccount = async (email: string): Promise<boolean> => {
+    if (!requireMainCreator()) return false;
+    try {
+      const res = await apiFetch(`/api/admin/users/${encodeURIComponent(email)}`, { method: 'DELETE' });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not delete user account.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast(`Deleted user account ${email}.`);
+      return true;
+    } catch {
+      showToast('Could not delete user account.', 'error');
+      return false;
+    }
+  };
+
+  const adminUpdateTransaction = async (
+    txId: string,
+    updates: {
+      status?: string;
+      borrowStatus?: BorrowLifecycleStatus;
+      damageFineStatus?: CampusTransaction['damageFineStatus'];
+      note?: string;
+    }
+  ): Promise<boolean> => {
+    if (!requireMainCreator()) return false;
+    try {
+      const res = await apiFetch(`/api/admin/transactions/${encodeURIComponent(txId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(updates),
+      });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not update transaction.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Transaction updated by Main Creator.');
+      return true;
+    } catch {
+      showToast('Could not update transaction.', 'error');
+      return false;
+    }
+  };
+
+  const adminUpdateMediation = async (
+    caseId: string,
+    updates: { status?: MediationCase['status']; agreedFineAmount?: number; note?: string }
+  ): Promise<boolean> => {
+    if (!requireMainCreator()) return false;
+    try {
+      const res = await apiFetch(`/api/admin/mediations/${encodeURIComponent(caseId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(updates),
+      });
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; state?: ScopedServerState }>(res);
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Could not update mediation case.', 'error');
+        return false;
+      }
+      if (data.state) applyServerState(data.state);
+      showToast('Mediation case updated by Main Creator.');
+      return true;
+    } catch {
+      showToast('Could not update mediation case.', 'error');
+      return false;
     }
   };
 
@@ -1662,6 +1855,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         addReport,
         resolveReport,
         addCategory,
+        deleteCategory,
+        editPost,
+        deletePost,
+        deleteComment,
+        toggleBanUser,
+        deleteUserAccount,
+        adminUpdateTransaction,
+        adminUpdateMediation,
         updateAccountDetails,
         markNotificationsRead,
         loggedInMembersCount: publicMetrics.activeLoggedInUsers,

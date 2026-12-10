@@ -20,6 +20,7 @@ import CommunityPage from './pages/CommunityPage';
 import DashboardPage from './pages/DashboardPage';
 import ImpactPage from './pages/ImpactPage';
 import AdminPage from './pages/AdminPage';
+import ActivityMonitorPage from './pages/ActivityMonitorPage';
 import ThreeInspectorPage from './pages/ThreeInspectorPage';
 import NetworkSecurityPage from './pages/NetworkSecurityPage';
 import type { ResourceItem } from './types';
@@ -75,6 +76,7 @@ function AppShell() {
           <Route path="/dashboard" element={<DashboardPage onSelectResource={setSelectedResource} />} />
           <Route path="/impact" element={<ImpactPage />} />
           <Route path="/admin" element={<AdminPage />} />
+          <Route path="/activity-monitor" element={<ActivityMonitorPage />} />
           <Route path="/3d-inspector" element={<ThreeInspectorPage />} />
           <Route path="/network-security" element={<NetworkSecurityPage />} />
           <Route path="/network-security/firewall" element={<NetworkSecurityPage initialTab="firewall" />} />

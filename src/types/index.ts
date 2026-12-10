@@ -47,6 +47,8 @@ export interface StudentUser {
   verified: boolean;
   greenPoints: number;
   bio?: string;
+  banned?: boolean;
+  banReason?: string;
 }
 
 export interface RegisteredAccount extends StudentUser {
@@ -182,12 +184,14 @@ export interface SeniorMentor {
 export interface CommunityComment {
   id: string;
   author: string;
+  authorEmail?: string;
   text: string;
 }
 
 export interface CommunityPost {
   id: string;
   author: string;
+  authorEmail?: string;
   department: DepartmentCode;
   channel: string;
   type: string;
@@ -370,6 +374,7 @@ export interface ActiveSessionInfo {
   loginAt: string;
   lastActiveAt: number;
   deviceLabel?: string;
+  ip?: string;
 }
 
 export interface LoginEvent {
@@ -377,8 +382,44 @@ export interface LoginEvent {
   email: string;
   name: string;
   department: DepartmentCode;
-  event: 'register' | 'login' | 'logout' | 'expired';
+  event: 'register' | 'login' | 'failed_login' | 'logout' | 'expired';
   timestamp: string;
+  deviceLabel?: string;
+  ip?: string;
+  detail?: string;
+}
+
+export type ActivityActionType =
+  | 'login'
+  | 'logout'
+  | 'failed_login'
+  | 'register'
+  | 'session_expired'
+  | 'resource_added'
+  | 'resource_edited'
+  | 'resource_deleted'
+  | 'borrow_request'
+  | 'payment'
+  | 'negotiation'
+  | 'mediation_message'
+  | 'post'
+  | 'comment'
+  | 'report'
+  | 'search'
+  | 'admin_action'
+  | 'network_diagnostic';
+
+export interface SiteActivityEvent {
+  id: string;
+  action: ActivityActionType;
+  actorEmail: string;
+  actorName: string;
+  actorDept?: DepartmentCode | string;
+  target?: string;
+  detail: string;
+  timestamp: string;
+  createdAtMs: number;
+  ip?: string;
   deviceLabel?: string;
 }
 

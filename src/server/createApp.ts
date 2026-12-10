@@ -15,9 +15,11 @@ import {
   INITIAL_RESOURCES,
   isMainCreatorEmail,
   isPsgCollegeEmail,
+  MAIN_CREATOR,
 } from '../data/mockData.ts';
 import type {
   ActiveSessionInfo,
+  ActivityActionType,
   AppNotification,
   BorrowLifecycleStatus,
   CampusTransaction,
@@ -36,6 +38,7 @@ import type {
   ResourceItem,
   ResourceRequest,
   SearchLog,
+  SiteActivityEvent,
   StudentUser,
   VisitorLog,
 } from '../types/index.ts';
@@ -65,6 +68,7 @@ const GEMINI_MODEL = 'gemini-4-hydrogen';
 export const SESSION_COOKIE_NAME = 'resource_session';
 const SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes inactivity / closed timeout
 const CAMPUS_KV_KEY = 'resource:campus-state:v1';
+const MAX_ACTIVITY_EVENTS = 5000;
 
 interface StoredSession extends ActiveSessionInfo {
   tokenHash: string;
@@ -83,6 +87,7 @@ interface CampusState {
   registeredAccounts: RegisteredAccount[];
   sessions: StoredSession[];
   loginEvents: LoginEvent[];
+  activityLogs: SiteActivityEvent[];
   passwordResets: Record<string, PasswordResetRecord>;
   visitLogs: VisitorLog[];
   resources: ResourceItem[];
@@ -223,6 +228,7 @@ function createDefaultState(): CampusState {
     registeredAccounts: [],
     sessions: [],
     loginEvents: [],
+    activityLogs: [],
     passwordResets: {},
     visitLogs: [],
     resources: [...INITIAL_RESOURCES],
@@ -249,6 +255,7 @@ function sanitizeParsedState(parsed: Partial<CampusState>): { state: CampusState
   const registeredAccounts: RegisteredAccount[] = rawAccounts.map((acc) => {
     const cleanEmail = String(acc.email || '').trim().toLowerCase();
     const role = isMainCreatorEmail(cleanEmail) ? 'admin' : 'student';
+    const isBanned = isMainCreatorEmail(cleanEmail) ? false : Boolean(acc.banned);
     const { password: legacyPassword, payoutAccount: _legacyPayout, ...rest } = acc as RegisteredAccount & {
       payoutAccount?: unknown;
     };
@@ -258,13 +265,13 @@ function sanitizeParsedState(parsed: Partial<CampusState>): { state: CampusState
     if (legacyPassword && !acc.passwordHash) {
       migrated = true;
       const hashed = hashPassword(legacyPassword);
-      return { ...rest, email: cleanEmail, role, passwordHash: hashed };
+      return { ...rest, email: cleanEmail, role, banned: isBanned, passwordHash: hashed };
     }
     if (legacyPassword) {
       migrated = true;
-      return { ...rest, email: cleanEmail, role };
+      return { ...rest, email: cleanEmail, role, banned: isBanned };
     }
-    return { ...rest, email: cleanEmail, role };
+    return { ...rest, email: cleanEmail, role, banned: isBanned };
   });
 
   const rawResources = Array.isArray(parsed.resources) ? parsed.resources : base.resources;
@@ -326,7 +333,8 @@ function sanitizeParsedState(parsed: Partial<CampusState>): { state: CampusState
     ...parsed,
     registeredAccounts,
     sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-    loginEvents: Array.isArray(parsed.loginEvents) ? parsed.loginEvents : [],
+    loginEvents: Array.isArray(parsed.loginEvents) ? parsed.loginEvents.slice(0, MAX_ACTIVITY_EVENTS) : [],
+    activityLogs: Array.isArray(parsed.activityLogs) ? parsed.activityLogs.slice(0, MAX_ACTIVITY_EVENTS) : [],
     passwordResets:
       parsed.passwordResets && typeof parsed.passwordResets === 'object' ? parsed.passwordResets : {},
     visitLogs: Array.isArray(parsed.visitLogs) ? parsed.visitLogs : [],
@@ -379,7 +387,7 @@ let lastCampusKvSyncAt = 0;
 export async function syncCampusStateFromKv(force = false): Promise<void> {
   if (!hasRemoteKv()) return;
   const now = Date.now();
-  if (!force && lastCampusKvSyncAt > 0 && now - lastCampusKvSyncAt < 3000) return;
+  if (!force && lastCampusKvSyncAt > 0 && now - lastCampusKvSyncAt < 1200) return;
   const remote = await loadRemoteJson<Partial<CampusState>>(CAMPUS_KV_KEY);
   lastCampusKvSyncAt = Date.now();
   if (remote && typeof remote === 'object') {
@@ -412,6 +420,55 @@ function toSessionUser(acc: RegisteredAccount): StudentUser {
   };
 }
 
+function logSiteActivity(entry: {
+  action: ActivityActionType;
+  actorEmail: string;
+  actorName: string;
+  actorDept?: string;
+  target?: string;
+  detail: string;
+  ip?: string;
+  deviceLabel?: string;
+}) {
+  const event: SiteActivityEvent = {
+    id: `act-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    action: entry.action,
+    actorEmail: String(entry.actorEmail || '').trim().toLowerCase().slice(0, 120),
+    actorName: String(entry.actorName || 'User').trim().slice(0, 80),
+    actorDept: entry.actorDept ? String(entry.actorDept).slice(0, 24) : undefined,
+    target: entry.target ? String(entry.target).trim().slice(0, 120) : undefined,
+    detail: String(entry.detail || '').trim().slice(0, 240),
+    timestamp: nowStamp(),
+    createdAtMs: Date.now(),
+    ip: entry.ip ? String(entry.ip).slice(0, 64) : undefined,
+    deviceLabel: entry.deviceLabel ? String(entry.deviceLabel).slice(0, 48) : undefined,
+  };
+  campusState.activityLogs = [event, ...campusState.activityLogs].slice(0, MAX_ACTIVITY_EVENTS);
+}
+
+function recordLoginEvent(entry: {
+  email: string;
+  name: string;
+  department: StudentUser['department'];
+  event: LoginEvent['event'];
+  deviceLabel?: string;
+  ip?: string;
+  detail?: string;
+}) {
+  const evt: LoginEvent = {
+    id: `evt-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    email: entry.email.trim().toLowerCase(),
+    name: entry.name,
+    department: entry.department,
+    event: entry.event,
+    timestamp: nowStamp(),
+    deviceLabel: entry.deviceLabel,
+    ip: entry.ip,
+    detail: entry.detail ? entry.detail.slice(0, 180) : undefined,
+  };
+  campusState.loginEvents = [evt, ...campusState.loginEvents].slice(0, MAX_ACTIVITY_EVENTS);
+}
+
 export function pruneExpiredSessions(): boolean {
   const now = Date.now();
   const active: StoredSession[] = [];
@@ -422,18 +479,24 @@ export function pruneExpiredSessions(): boolean {
       active.push(s);
     } else {
       changed = true;
-      campusState.loginEvents = [
-        {
-          id: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          email: s.email,
-          name: s.name,
-          department: s.department,
-          event: 'expired' as const,
-          timestamp: nowStamp(),
-          deviceLabel: s.deviceLabel,
-        },
-        ...campusState.loginEvents,
-      ].slice(0, 400);
+      recordLoginEvent({
+        email: s.email,
+        name: s.name,
+        department: s.department,
+        event: 'expired',
+        deviceLabel: s.deviceLabel,
+        ip: s.ip,
+      });
+      logSiteActivity({
+        action: 'session_expired',
+        actorEmail: s.email,
+        actorName: s.name,
+        actorDept: s.department,
+        target: s.deviceLabel || 'Session',
+        detail: 'Session expired due to inactivity or timeout.',
+        ip: s.ip,
+        deviceLabel: s.deviceLabel,
+      });
     }
   }
 
@@ -519,6 +582,13 @@ function extractDeviceLabel(req: Request): string {
   return 'Web Browser';
 }
 
+function extractClientIp(req: Request): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const realIp = String(req.headers['x-real-ip'] || '').trim();
+  const raw = fwd || realIp || req.ip || req.socket?.remoteAddress || 'unknown';
+  return raw.replace(/^::ffff:/, '').slice(0, 64);
+}
+
 function isHttpsRequest(req: Request): boolean {
   const fwdProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
   const origin = String(req.headers.origin || '').toLowerCase();
@@ -587,7 +657,8 @@ export interface AuthedRequest extends Request {
 
 export function resolveSessionByToken(
   token: string,
-  deviceLabel = 'Web Browser'
+  deviceLabel = 'Web Browser',
+  ip?: string
 ): { user: StudentUser; session: StoredSession; tokenToRefresh?: string } | null {
   if (!token) return null;
   const tokenHash = sha256Hex(token);
@@ -599,6 +670,11 @@ export function resolveSessionByToken(
   if (sess) {
     const account = campusState.registeredAccounts.find((a) => a.email.toLowerCase() === sess.email.toLowerCase());
     if (account) {
+      if (account.banned && !isMainCreatorEmail(account.email)) {
+        campusState.sessions = campusState.sessions.filter((s) => s.email.toLowerCase() !== account.email.toLowerCase());
+        return null;
+      }
+      if (ip) sess.ip = ip;
       return { user: toSessionUser(account), session: sess };
     }
   }
@@ -609,6 +685,9 @@ export function resolveSessionByToken(
 
   const cleanEmail = signed.email.trim().toLowerCase();
   let account = campusState.registeredAccounts.find((a) => a.email.toLowerCase() === cleanEmail);
+  if (account && account.banned && !isMainCreatorEmail(cleanEmail)) {
+    return null;
+  }
   if (!account) {
     const creator = getCreatorByEmail(cleanEmail);
     account = {
@@ -644,6 +723,7 @@ export function resolveSessionByToken(
     lastActiveAt: Date.now(),
     expiresAt: Date.now() + SESSION_TTL_MS,
     deviceLabel,
+    ip,
   };
   campusState.sessions = [hydratedSess, ...campusState.sessions];
   const sessionUser = toSessionUser(account);
@@ -655,7 +735,7 @@ export function resolveSessionByToken(
 function resolveAuthSession(req: AuthedRequest): { user: StudentUser; session: StoredSession; tokenToRefresh?: string } | null {
   const token = extractToken(req);
   if (!token) return null;
-  return resolveSessionByToken(token, extractDeviceLabel(req));
+  return resolveSessionByToken(token, extractDeviceLabel(req), extractClientIp(req));
 }
 
 function verifyMutationOrigin(req: Request): boolean {
@@ -708,7 +788,9 @@ function buildScopedStateForUser(user: StudentUser) {
     paymentOrders: isAdmin
       ? campusState.paymentOrders
       : campusState.paymentOrders.filter((ord) => isParticipant(ord, user)),
-    mediationCases: campusState.mediationCases.filter((mc) => isParticipant(mc, user)),
+    mediationCases: isAdmin
+      ? campusState.mediationCases
+      : campusState.mediationCases.filter((mc) => isParticipant(mc, user)),
     notifications: campusState.notifications.filter(
       (n) => !n.recipientEmail || n.recipientEmail.trim().toLowerCase() === uEmail
     ),
@@ -1014,6 +1096,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       const expiresAt = Date.now() + SESSION_TTL_MS;
       const rawToken = issueSignedSessionToken(sessionUser, sessionId, expiresAt);
       const deviceLabel = extractDeviceLabel(req);
+      const ip = extractClientIp(req);
       const sessionRecord: StoredSession = {
         sessionId,
         tokenHash: sha256Hex(rawToken),
@@ -1026,22 +1109,29 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         lastActiveAt: Date.now(),
         expiresAt,
         deviceLabel,
+        ip,
       };
 
       campusState.registeredAccounts = [newAcc, ...campusState.registeredAccounts];
       campusState.sessions = [sessionRecord, ...campusState.sessions];
-      campusState.loginEvents = [
-        {
-          id: `evt-${Date.now()}`,
-          email: cleanEmail,
-          name: sessionUser.name,
-          department: sessionUser.department,
-          event: 'register' as const,
-          timestamp: nowStamp(),
-          deviceLabel,
-        },
-        ...campusState.loginEvents,
-      ].slice(0, 400);
+      recordLoginEvent({
+        email: cleanEmail,
+        name: sessionUser.name,
+        department: sessionUser.department,
+        event: 'register',
+        deviceLabel,
+        ip,
+      });
+      logSiteActivity({
+        action: 'register',
+        actorEmail: cleanEmail,
+        actorName: sessionUser.name,
+        actorDept: sessionUser.department,
+        target: sessionUser.regNo,
+        detail: `New PSG iTech account registered (${sessionUser.department} · ${sessionUser.academicYear}).`,
+        ip,
+        deviceLabel,
+      });
       upsertVisitLog(sessionUser);
       persistState();
 
@@ -1064,6 +1154,8 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     try {
       const email = String(req.body?.email || '');
       const password = String(req.body?.password || '');
+      const deviceLabel = extractDeviceLabel(req);
+      const ip = extractClientIp(req);
 
       if (!isPsgCollegeEmail(email)) {
         return res.status(400).json({
@@ -1075,6 +1167,25 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       const cleanEmail = email.trim().toLowerCase();
       const account = campusState.registeredAccounts.find((acc) => acc.email.toLowerCase() === cleanEmail);
       if (!account) {
+        recordLoginEvent({
+          email: cleanEmail,
+          name: cleanEmail.split('@')[0],
+          department: 'CSE',
+          event: 'failed_login',
+          deviceLabel,
+          ip,
+          detail: 'Failed login: unregistered PSG iTech email',
+        });
+        logSiteActivity({
+          action: 'failed_login',
+          actorEmail: cleanEmail,
+          actorName: cleanEmail.split('@')[0],
+          target: 'Sign In',
+          detail: 'Failed sign-in attempt (email not registered).',
+          ip,
+          deviceLabel,
+        });
+        persistState();
         return res.status(401).json({
           ok: false,
           notRegistered: true,
@@ -1082,8 +1193,57 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         });
       }
 
+      if (account.banned && !isMainCreatorEmail(cleanEmail)) {
+        recordLoginEvent({
+          email: cleanEmail,
+          name: account.name,
+          department: account.department,
+          event: 'failed_login',
+          deviceLabel,
+          ip,
+          detail: 'Blocked login attempt for suspended account',
+        });
+        logSiteActivity({
+          action: 'failed_login',
+          actorEmail: cleanEmail,
+          actorName: account.name,
+          actorDept: account.department,
+          target: 'Suspended Account',
+          detail: 'Blocked sign-in attempt on suspended account.',
+          ip,
+          deviceLabel,
+        });
+        persistState();
+        return res.status(403).json({
+          ok: false,
+          error: account.banReason
+            ? `Your account has been suspended by Main Creator: ${account.banReason}`
+            : 'Your account has been suspended by Main Creator.',
+        });
+      }
+
       const valid = verifyPassword(password, account.passwordHash);
       if (!valid) {
+        recordLoginEvent({
+          email: cleanEmail,
+          name: account.name,
+          department: account.department,
+          event: 'failed_login',
+          deviceLabel,
+          ip,
+          detail: 'Failed login: incorrect password',
+        });
+        logSiteActivity({
+          action: 'failed_login',
+          actorEmail: cleanEmail,
+          actorName: account.name,
+          actorDept: account.department,
+          target: 'Sign In',
+          detail: 'Failed sign-in attempt (incorrect password).',
+          ip,
+          deviceLabel,
+        });
+        persistState();
         return res.status(401).json({
           ok: false,
           error: 'Incorrect password. Please check your password or use "Forgot Password".',
@@ -1094,7 +1254,6 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       const sessionId = `sess-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
       const expiresAt = Date.now() + SESSION_TTL_MS;
       const rawToken = issueSignedSessionToken(sessionUser, sessionId, expiresAt);
-      const deviceLabel = extractDeviceLabel(req);
       const sessionRecord: StoredSession = {
         sessionId,
         tokenHash: sha256Hex(rawToken),
@@ -1107,21 +1266,28 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         lastActiveAt: Date.now(),
         expiresAt,
         deviceLabel,
+        ip,
       };
 
       campusState.sessions = [sessionRecord, ...campusState.sessions];
-      campusState.loginEvents = [
-        {
-          id: `evt-${Date.now()}`,
-          email: cleanEmail,
-          name: sessionUser.name,
-          department: sessionUser.department,
-          event: 'login' as const,
-          timestamp: nowStamp(),
-          deviceLabel,
-        },
-        ...campusState.loginEvents,
-      ].slice(0, 400);
+      recordLoginEvent({
+        email: cleanEmail,
+        name: sessionUser.name,
+        department: sessionUser.department,
+        event: 'login',
+        deviceLabel,
+        ip,
+      });
+      logSiteActivity({
+        action: 'login',
+        actorEmail: cleanEmail,
+        actorName: sessionUser.name,
+        actorDept: sessionUser.department,
+        target: deviceLabel,
+        detail: `Signed in cleanly (${sessionUser.role === 'admin' ? 'Main Creator' : 'Member'}).`,
+        ip,
+        deviceLabel,
+      });
       upsertVisitLog(sessionUser);
       persistState();
 
@@ -1142,24 +1308,32 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
 
   app.post('/api/auth/logout', (req: AuthedRequest, res) => {
     const token = extractToken(req);
+    const ip = extractClientIp(req);
+    const deviceLabel = extractDeviceLabel(req);
     if (token) {
       const tokenHash = sha256Hex(token);
       revokedTokenHashes.add(tokenHash);
       const sess = campusState.sessions.find((s) => safeTimingEqualHex(s.tokenHash, tokenHash));
       campusState.sessions = campusState.sessions.filter((s) => !safeTimingEqualHex(s.tokenHash, tokenHash));
       if (sess) {
-        campusState.loginEvents = [
-          {
-            id: `evt-${Date.now()}`,
-            email: sess.email,
-            name: sess.name,
-            department: sess.department,
-            event: 'logout' as const,
-            timestamp: nowStamp(),
-            deviceLabel: sess.deviceLabel,
-          },
-          ...campusState.loginEvents,
-        ].slice(0, 400);
+        recordLoginEvent({
+          email: sess.email,
+          name: sess.name,
+          department: sess.department,
+          event: 'logout',
+          deviceLabel: sess.deviceLabel || deviceLabel,
+          ip: ip || sess.ip,
+        });
+        logSiteActivity({
+          action: 'logout',
+          actorEmail: sess.email,
+          actorName: sess.name,
+          actorDept: sess.department,
+          target: sess.deviceLabel || deviceLabel,
+          detail: 'Signed out of RE:SOURCE.',
+          ip: ip || sess.ip,
+          deviceLabel: sess.deviceLabel || deviceLabel,
+        });
       }
       persistState();
       broadcastUpdate('metrics');
@@ -1194,11 +1368,20 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         requestedAt: nowStamp(),
         adminCode: code,
       };
+      logSiteActivity({
+        action: 'admin_action',
+        actorEmail: cleanEmail,
+        actorName: cleanEmail.split('@')[0],
+        target: 'Password Reset',
+        detail: 'Requested 6-digit password reset verification code.',
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
       persistState();
       console.info(`[RE:SOURCE Auth] Password reset requested for ${cleanEmail} (6-digit code logged for Main Creator verification).`);
       return res.json({
         ok: true,
-        message: 'Reset request submitted. Contact Main Creator SATHISHWARAN N (26c142@psgitech.ac.in) for your 6-digit verification code.',
+        message: `Reset request submitted. Contact Main Creator ${MAIN_CREATOR.name} (${MAIN_CREATOR.email}) for your 6-digit verification code.`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to issue reset code.';
@@ -1249,6 +1432,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       };
       delete campusState.passwordResets[cleanEmail];
       campusState.sessions = campusState.sessions.filter((s) => s.email.toLowerCase() !== cleanEmail);
+      logSiteActivity({
+        action: 'admin_action',
+        actorEmail: cleanEmail,
+        actorName: campusState.registeredAccounts[idx].name,
+        actorDept: campusState.registeredAccounts[idx].department,
+        target: 'Password Reset',
+        detail: 'Password updated via Main Creator verification code.',
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
       persistState();
       broadcastUpdate('metrics');
       return res.json({ ok: true });
@@ -1270,7 +1463,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const actorIsMain = isMainCreatorEmail(actor.email);
     const isSelf = actor.email.toLowerCase() === targetEmail;
     if (!actorIsMain && !isSelf) {
-      return res.status(403).json({ ok: false, error: 'Forbidden' });
+      return res.status(403).json({ ok: false, error: 'Forbidden: Main Creator admin privileges required.' });
     }
 
     if (updates.password && updates.password.trim().length > 0 && updates.password.trim().length < 6) {
@@ -1293,6 +1486,9 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
           ? { greenPoints: Math.max(0, Number(updates.greenPoints) || 0) }
           : {}),
         ...(actorIsMain && updates.verified !== undefined ? { verified: Boolean(updates.verified) } : {}),
+        ...(actorIsMain && updates.banned !== undefined && !isMainCreatorEmail(acc.email)
+          ? { banned: Boolean(updates.banned), banReason: updates.banReason }
+          : {}),
         ...(updates.password && updates.password.trim().length >= 6
           ? { passwordHash: hashPassword(updates.password.trim()) }
           : {}),
@@ -1310,6 +1506,17 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       };
     });
 
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: targetEmail,
+      detail: isSelf ? 'Updated own account profile.' : `Main Creator modified account details for ${targetEmail}.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+
     persistState();
     broadcastUpdate('account');
     const updatedAcc = campusState.registeredAccounts.find((a) => a.email.toLowerCase() === targetEmail);
@@ -1323,6 +1530,81 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
   // --- Authenticated Scoped State ---
   app.get('/api/campus-state', requireAuth, (req: AuthedRequest, res) => {
     return res.json({ ok: true, state: buildScopedStateForUser(req.authUser!) });
+  });
+
+  // --- Main Creator Only: Live Activity Monitor (5000 latest events, HTTP polling) ---
+  app.get('/api/admin/activity-monitor', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      if (hasRemoteKv()) {
+        await syncCampusStateFromKv(true);
+      }
+      pruneExpiredSessions();
+
+      const filterUser = String(req.query?.user || '').trim().toLowerCase();
+      const filterAction = String(req.query?.action || '').trim().toLowerCase();
+      const filterDate = String(req.query?.date || '').trim();
+      const filterQ = String(req.query?.q || '').trim().toLowerCase();
+
+      const matchesFilters = (item: {
+        actorEmail?: string;
+        actorName?: string;
+        email?: string;
+        name?: string;
+        action?: string;
+        event?: string;
+        timestamp?: string;
+        target?: string;
+        detail?: string;
+        ip?: string;
+        deviceLabel?: string;
+      }) => {
+        const emailVal = (item.actorEmail || item.email || '').toLowerCase();
+        const nameVal = (item.actorName || item.name || '').toLowerCase();
+        const actionVal = (item.action || item.event || '').toLowerCase();
+        const tsVal = item.timestamp || '';
+        if (filterUser && !emailVal.includes(filterUser) && !nameVal.includes(filterUser)) return false;
+        if (filterAction && filterAction !== 'all' && actionVal !== filterAction) return false;
+        if (filterDate && !tsVal.startsWith(filterDate)) return false;
+        if (filterQ) {
+          const hay = [
+            emailVal,
+            nameVal,
+            actionVal,
+            item.target || '',
+            item.detail || '',
+            item.ip || '',
+            item.deviceLabel || '',
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(filterQ)) return false;
+        }
+        return true;
+      };
+
+      const activeSessions = campusState.sessions.map(({ tokenHash: _th, ...rest }) => rest);
+      const loginEvents = campusState.loginEvents.filter(matchesFilters);
+      const activityLogs = campusState.activityLogs.filter(matchesFilters);
+
+      return res.json({
+        ok: true,
+        metrics: getPublicMetrics(),
+        activeSessions,
+        loginEvents,
+        activityLogs,
+        totalLoginEvents: campusState.loginEvents.length,
+        totalActivityEvents: campusState.activityLogs.length,
+        registeredUsers: campusState.registeredAccounts.map((a) => ({
+          email: a.email,
+          name: a.name,
+          department: a.department,
+        })),
+        lastSyncedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load activity monitor.';
+      return res.status(500).json({ ok: false, error: msg });
+    }
   });
 
   // --- Admin-Only Live Login Analytics & Controls ---
@@ -1342,12 +1624,183 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       registeredAccounts: campusState.registeredAccounts.map(sanitizeAccount),
       activeSessions: campusState.sessions.map(({ tokenHash: _th, ...rest }) => rest),
       visitLogs: campusState.visitLogs,
-      loginEvents: campusState.loginEvents.slice(0, 150),
+      loginEvents: campusState.loginEvents.slice(0, 500),
       searchLogs: campusState.searchLogs,
       transactions: campusState.transactions,
       reports: campusState.reports,
+      mediationCases: campusState.mediationCases,
+      posts: campusState.posts,
       pendingResets,
     });
+  });
+
+  app.post('/api/admin/users/:email/ban', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const targetEmail = decodeURIComponent(String(req.params.email || '')).trim().toLowerCase();
+    if (!targetEmail) return res.status(400).json({ ok: false, error: 'Missing target email.' });
+    if (isMainCreatorEmail(targetEmail)) {
+      return res.status(400).json({ ok: false, error: 'Cannot ban the Main Creator account.' });
+    }
+    const target = campusState.registeredAccounts.find((a) => a.email.toLowerCase() === targetEmail);
+    if (!target) {
+      return res.status(404).json({ ok: false, error: 'User account not found.' });
+    }
+    const nextBanned = req.body?.banned !== undefined ? Boolean(req.body.banned) : !Boolean(target.banned);
+    const banReason = String(req.body?.banReason || '').trim() || undefined;
+
+    campusState.registeredAccounts = campusState.registeredAccounts.map((a) =>
+      a.email.toLowerCase() === targetEmail
+        ? { ...a, banned: nextBanned, banReason: nextBanned ? banReason || 'Suspended by Main Creator.' : undefined }
+        : a
+    );
+    if (nextBanned) {
+      campusState.sessions = campusState.sessions.filter((s) => s.email.toLowerCase() !== targetEmail);
+    }
+
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: targetEmail,
+      detail: nextBanned ? `Suspended user account (${banReason || 'policy violation'}).` : 'Unbanned user account.',
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+
+    persistState();
+    broadcastUpdate('account');
+    return res.json({
+      ok: true,
+      registeredAccounts: campusState.registeredAccounts.map(sanitizeAccount),
+      state: buildScopedStateForUser(actor),
+    });
+  });
+
+  app.delete('/api/admin/users/:email', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const targetEmail = decodeURIComponent(String(req.params.email || '')).trim().toLowerCase();
+    if (!targetEmail) return res.status(400).json({ ok: false, error: 'Missing target email.' });
+    if (isMainCreatorEmail(targetEmail)) {
+      return res.status(400).json({ ok: false, error: 'Cannot delete the Main Creator account.' });
+    }
+    const existed = campusState.registeredAccounts.some((a) => a.email.toLowerCase() === targetEmail);
+    if (!existed) {
+      return res.status(404).json({ ok: false, error: 'User account not found.' });
+    }
+
+    campusState.registeredAccounts = campusState.registeredAccounts.filter(
+      (a) => a.email.toLowerCase() !== targetEmail
+    );
+    campusState.sessions = campusState.sessions.filter((s) => s.email.toLowerCase() !== targetEmail);
+    delete campusState.passwordResets[targetEmail];
+
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: targetEmail,
+      detail: `Main Creator deleted user account ${targetEmail}.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+
+    persistState();
+    broadcastUpdate('account');
+    return res.json({
+      ok: true,
+      registeredAccounts: campusState.registeredAccounts.map(sanitizeAccount),
+      state: buildScopedStateForUser(actor),
+    });
+  });
+
+  app.patch('/api/admin/transactions/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const txId = req.params.id;
+    const existing = campusState.transactions.find((t) => t.id === txId);
+    if (!existing) return res.status(404).json({ ok: false, error: 'Transaction not found.' });
+
+    const body = req.body || {};
+    campusState.transactions = campusState.transactions.map((t) =>
+      t.id === txId
+        ? {
+            ...t,
+            ...(body.status !== undefined ? { status: String(body.status) } : {}),
+            ...(body.borrowStatus !== undefined ? { borrowStatus: body.borrowStatus } : {}),
+            ...(body.damageFineStatus !== undefined ? { damageFineStatus: body.damageFineStatus } : {}),
+            ...(body.note !== undefined ? { note: String(body.note) } : {}),
+          }
+        : t
+    );
+
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: existing.resourceName,
+      detail: `Main Creator updated transaction ${txId} (${String(body.status || existing.status)}).`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+
+    persistState();
+    broadcastUpdate('orders');
+    return res.json({ ok: true, transactions: campusState.transactions, state: buildScopedStateForUser(actor) });
+  });
+
+  app.patch('/api/admin/mediations/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const caseId = req.params.id;
+    const existing = campusState.mediationCases.find((m) => m.id === caseId);
+    if (!existing) return res.status(404).json({ ok: false, error: 'Mediation case not found.' });
+
+    const body = req.body || {};
+    const nextStatus = body.status as MediationCase['status'] | undefined;
+    const nextAgreed =
+      body.agreedFineAmount !== undefined ? Math.max(0, Math.round(Number(body.agreedFineAmount) || 0)) : existing.agreedFineAmount;
+    const adminNote = String(body.note || '').trim();
+
+    const updated: MediationCase = {
+      ...existing,
+      ...(nextStatus && ['Open', 'Proposed', 'Agreed', 'Paid'].includes(nextStatus) ? { status: nextStatus } : {}),
+      ...(nextAgreed !== undefined ? { agreedFineAmount: nextAgreed } : {}),
+      ...(adminNote
+        ? {
+            messages: [
+              ...existing.messages,
+              {
+                id: `mm-${Date.now()}`,
+                senderEmail: actor.email,
+                senderName: `${actor.name} (Main Creator)`,
+                senderRole: 'system' as const,
+                text: adminNote,
+                suggestedFineAmount: nextAgreed,
+                timestamp: nowStamp(),
+              },
+            ],
+          }
+        : {}),
+      updatedAt: nowStamp(),
+    };
+
+    campusState.mediationCases = campusState.mediationCases.map((m) => (m.id === caseId ? updated : m));
+
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: existing.resourceName,
+      detail: `Main Creator updated mediation case ${caseId} -> ${updated.status}.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+
+    persistState();
+    broadcastUpdate('mediation');
+    return res.json({ ok: true, mediationCases: campusState.mediationCases, state: buildScopedStateForUser(actor) });
   });
 
   // --- Resources CRUD (Atomic, Shared DB, No Arbitrary Price Limits) ---
@@ -1447,6 +1900,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const pts = action === 'Donate' ? 100 : 50;
     awardGreenPoints(user.email, pts);
     pushNotification(`Published "${newItem.name}" (${newItem.action}). Earned +${pts} Green Points.`, user.email);
+    logSiteActivity({
+      action: 'resource_added',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: newItem.name,
+      detail: `Added ${newItem.action} listing "${newItem.name}" (${newItem.category}${newItem.price > 0 ? ` · ₹${newItem.price}` : ' · Free'}).`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('resources');
 
@@ -1534,6 +1997,19 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     };
 
     campusState.resources = campusState.resources.map((r) => (r.id === targetId ? updatedItem : r));
+    logSiteActivity({
+      action: !isOwner && isAdmin ? 'admin_action' : 'resource_edited',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: updatedItem.name,
+      detail:
+        !isOwner && isAdmin
+          ? `Main Creator edited listing "${updatedItem.name}" (Status: ${updatedItem.status}).`
+          : `Edited listing "${updatedItem.name}" (Status: ${updatedItem.status}${updatedItem.price > 0 ? ` · ₹${updatedItem.price}` : ''}).`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('resources');
 
@@ -1550,10 +2026,24 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const isOwner =
       existing.sellerId === user.id ||
       (Boolean(existing.sellerEmail) && existing.sellerEmail!.toLowerCase() === user.email.toLowerCase());
-    if (!isOwner && !isMainCreatorEmail(user.email)) {
+    const isAdmin = isMainCreatorEmail(user.email);
+    if (!isOwner && !isAdmin) {
       return res.status(403).json({ ok: false, error: 'Only the seller or Main Creator can delete this listing.' });
     }
     campusState.resources = campusState.resources.filter((r) => r.id !== targetId);
+    logSiteActivity({
+      action: !isOwner && isAdmin ? 'admin_action' : 'resource_deleted',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: existing.name,
+      detail:
+        !isOwner && isAdmin
+          ? `Main Creator deleted listing "${existing.name}" (owned by ${existing.sellerName}).`
+          : `Deleted listing "${existing.name}".`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('resources');
     return res.json({ ok: true, state: buildScopedStateForUser(user) });
@@ -1673,6 +2163,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       `Sent negotiation offer of ₹${neg.offeredPrice} to ${resource.sellerName} for "${resource.name}".`,
       user.email
     );
+    logSiteActivity({
+      action: 'negotiation',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: resource.name,
+      detail: `Submitted price offer of ₹${neg.offeredPrice} to ${resource.sellerName}.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('negotiations', [user.email, resource.sellerEmail || '']);
 
@@ -1771,6 +2271,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       pushNotification(`${user.name} declined the negotiation for "${neg.resourceName}".`, counterpartEmail);
     }
 
+    logSiteActivity({
+      action: 'negotiation',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: neg.resourceName,
+      detail: `Negotiation response: ${nextStatus}${entryPrice ? ` (₹${entryPrice})` : ''}.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('negotiations', [neg.buyerEmail || '', neg.sellerEmail || '']);
 
@@ -2034,6 +2544,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         `${buyer.name} confirmed ${actionType} (${paymentMethod}) for "${resourceName}" (₹${amountInr}).`,
         sellerEmail
       );
+      logSiteActivity({
+        action: 'payment',
+        actorEmail: buyer.email,
+        actorName: buyer.name,
+        actorDept: buyer.department,
+        target: resourceName,
+        detail: `${actionType} handover confirmed (${paymentMethod}) · ₹${amountInr}.`,
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
       persistState();
       broadcastUpdate('orders', [buyer.email, sellerEmail || '']);
       broadcastUpdate('resources');
@@ -2048,7 +2568,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const buyer = req.authUser!;
     const order = campusState.paymentOrders.find((o) => o.id === req.params.orderId);
     if (!order) return res.status(404).json({ ok: false, error: 'Order not found.' });
-    if (order.buyerEmail.toLowerCase() !== buyer.email.toLowerCase()) {
+    if (order.buyerEmail.toLowerCase() !== buyer.email.toLowerCase() && !isMainCreatorEmail(buyer.email)) {
       return res.status(403).json({ ok: false, error: 'Forbidden.' });
     }
     if (order.status !== 'Cancelled') {
@@ -2073,6 +2593,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
             : r
         );
       }
+      logSiteActivity({
+        action: 'payment',
+        actorEmail: buyer.email,
+        actorName: buyer.name,
+        actorDept: buyer.department,
+        target: order.resourceName,
+        detail: `Cancelled handover order (${order.actionType} · ₹${order.amountInr}).`,
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
       persistState();
       broadcastUpdate('orders', [order.buyerEmail, order.sellerEmail || '']);
       broadcastUpdate('resources');
@@ -2141,6 +2671,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     awardGreenPoints(user.email, 25);
     pushNotification(`${type} request sent by ${user.name} for "${resource.name}".`, resource.sellerEmail);
     pushNotification(`${type} request confirmed for "${resource.name}" (+25 Green Points).`, user.email);
+    logSiteActivity({
+      action: 'borrow_request',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: resource.name,
+      detail: `Submitted ${type} request for "${resource.name}" (owner: ${resource.sellerName}).`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('orders', [user.email, resource.sellerEmail || '']);
 
@@ -2161,6 +2701,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     campusState.transactions = campusState.transactions.map((t) =>
       t.id === tx.id ? { ...t, status, borrowStatus: borrowStatus ?? t.borrowStatus } : t
     );
+    logSiteActivity({
+      action: 'borrow_request',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: tx.resourceName,
+      detail: `Updated ${tx.type} status -> ${status}${borrowStatus ? ` (${borrowStatus})` : ''}.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('orders', [tx.buyerEmail || '', tx.sellerEmail || '']);
     return res.json({ ok: true, state: buildScopedStateForUser(user) });
@@ -2170,7 +2720,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const user = req.authUser!;
     const tx = campusState.transactions.find((t) => t.id === req.params.id);
     if (!tx) return res.status(404).json({ ok: false, error: 'Transaction not found.' });
-    if (!isParticipant(tx, user)) {
+    if (!isParticipant(tx, user) && !isMainCreatorEmail(user.email)) {
       return res.status(403).json({ ok: false, error: 'Forbidden.' });
     }
     const updates = req.body || {};
@@ -2184,6 +2734,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
           }
         : t
     );
+    logSiteActivity({
+      action: 'borrow_request',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: tx.resourceName,
+      detail: `Updated return inspection photo/check on "${tx.resourceName}".`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('orders', [tx.buyerEmail || '', tx.sellerEmail || '']);
     return res.json({ ok: true, state: buildScopedStateForUser(user) });
@@ -2194,7 +2754,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const tx = campusState.transactions.find((t) => t.id === req.params.id);
     if (!tx) return res.status(404).json({ ok: false, error: 'Transaction not found.' });
     const isSeller = tx.sellerId === user.id || tx.sellerEmail?.toLowerCase() === user.email.toLowerCase();
-    if (!isSeller) {
+    if (!isSeller && !isMainCreatorEmail(user.email)) {
       return res.status(403).json({ ok: false, error: 'Only the resource owner can charge a return damage fine.' });
     }
     const fineAmount = Math.round(Number(req.body?.fineAmount));
@@ -2221,6 +2781,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       `Damage fine of ₹${fineAmount} charged on "${tx.resourceName}" — please settle mutually with ${user.name}.`,
       tx.buyerEmail
     );
+    logSiteActivity({
+      action: 'payment',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: tx.resourceName,
+      detail: `Charged return damage fine of ₹${fineAmount} on "${tx.resourceName}".`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('orders', [tx.buyerEmail || '', tx.sellerEmail || '']);
     return res.json({ ok: true, state: buildScopedStateForUser(user) });
@@ -2280,6 +2850,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       `${user.name} opened a private Mediation Hub chat for "${tx.resourceName}".`,
       counterpartEmail
     );
+    logSiteActivity({
+      action: 'mediation_message',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: tx.resourceName,
+      detail: `Opened Mediation Hub case for "${tx.resourceName}".`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('mediation', [newCase.buyerEmail, newCase.sellerEmail]);
     return res.json({ ok: true, mediationCase: newCase, state: buildScopedStateForUser(user) });
@@ -2289,7 +2869,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const user = req.authUser!;
     const mc = campusState.mediationCases.find((m) => m.id === req.params.id);
     if (!mc) return res.status(404).json({ ok: false, error: 'Mediation room not found.' });
-    if (!isParticipant(mc, user)) {
+    if (!isParticipant(mc, user) && !isMainCreatorEmail(user.email)) {
       return res.status(403).json({ ok: false, error: 'Private chat restricted to buyer and seller only.' });
     }
 
@@ -2332,6 +2912,19 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       `New Mediation Hub message from ${user.name} on "${mc.resourceName}".`,
       counterpartEmail
     );
+    logSiteActivity({
+      action: 'mediation_message',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: mc.resourceName,
+      detail:
+        msgEntry.suggestedFineAmount !== undefined
+          ? `Sent mediation message with proposed fine ₹${msgEntry.suggestedFineAmount}.`
+          : `Sent mediation message on "${mc.resourceName}".`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('mediation', [mc.buyerEmail, mc.sellerEmail]);
     return res.json({ ok: true, mediationCase: updated, state: buildScopedStateForUser(user) });
@@ -2395,6 +2988,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       `Mutual settlement agreed at ₹${agreedFine} in Mediation Hub for "${mc.resourceName}".`,
       counterpartEmail
     );
+    logSiteActivity({
+      action: 'mediation_message',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: mc.resourceName,
+      detail: `Accepted mutual settlement fine of ₹${agreedFine} on "${mc.resourceName}".`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('mediation', [mc.buyerEmail, mc.sellerEmail]);
     return res.json({ ok: true, mediationCase: updated, state: buildScopedStateForUser(user) });
@@ -2449,6 +3052,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const newPost: CommunityPost = {
       id: `post-${Date.now()}`,
       author: user.name,
+      authorEmail: user.email,
       department: user.department,
       channel: String(req.body?.channel || 'General Campus'),
       type: String(req.body?.type || 'Tip'),
@@ -2459,9 +3063,94 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       createdAt: 'Just now',
     };
     campusState.posts = [newPost, ...campusState.posts];
+    logSiteActivity({
+      action: 'post',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: title,
+      detail: `Published community post "${title}" in ${newPost.channel}.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('posts');
     return res.json({ ok: true, state: buildScopedStateForUser(user) });
+  });
+
+  app.patch('/api/posts/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const postId = req.params.id;
+    const existing = campusState.posts.find((p) => p.id === postId);
+    if (!existing) return res.status(404).json({ ok: false, error: 'Post not found.' });
+
+    const title = req.body?.title !== undefined ? String(req.body.title).trim() || existing.title : existing.title;
+    const body = req.body?.body !== undefined ? String(req.body.body).trim() || existing.body : existing.body;
+    const channel = req.body?.channel !== undefined ? String(req.body.channel) : existing.channel;
+
+    campusState.posts = campusState.posts.map((p) =>
+      p.id === postId ? { ...p, title, body, channel } : p
+    );
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: title,
+      detail: `Main Creator edited community post "${title}" (by ${existing.author}).`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+    persistState();
+    broadcastUpdate('posts');
+    return res.json({ ok: true, state: buildScopedStateForUser(actor) });
+  });
+
+  app.delete('/api/posts/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const postId = req.params.id;
+    const existing = campusState.posts.find((p) => p.id === postId);
+    if (!existing) return res.status(404).json({ ok: false, error: 'Post not found.' });
+
+    campusState.posts = campusState.posts.filter((p) => p.id !== postId);
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: existing.title,
+      detail: `Main Creator deleted community post "${existing.title}" (by ${existing.author}).`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+    persistState();
+    broadcastUpdate('posts');
+    return res.json({ ok: true, state: buildScopedStateForUser(actor) });
+  });
+
+  app.delete('/api/posts/:id/comments/:commentId', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const postId = req.params.id;
+    const commentId = req.params.commentId;
+    const existing = campusState.posts.find((p) => p.id === postId);
+    if (!existing) return res.status(404).json({ ok: false, error: 'Post not found.' });
+
+    campusState.posts = campusState.posts.map((p) =>
+      p.id === postId ? { ...p, comments: p.comments.filter((c) => c.id !== commentId) } : p
+    );
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: existing.title,
+      detail: `Main Creator deleted a comment on post "${existing.title}".`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+    persistState();
+    broadcastUpdate('posts');
+    return res.json({ ok: true, state: buildScopedStateForUser(actor) });
   });
 
   app.post('/api/posts/:id/like', requireAuth, (req: AuthedRequest, res) => {
@@ -2475,17 +3164,28 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const user = req.authUser!;
     const text = String(req.body?.text || '').trim();
     if (!text) return res.status(400).json({ ok: false, error: 'Comment text is required.' });
+    const targetPost = campusState.posts.find((p) => p.id === req.params.id);
     campusState.posts = campusState.posts.map((p) =>
       p.id === req.params.id
         ? {
             ...p,
             comments: [
               ...p.comments,
-              { id: `c-${Date.now()}`, author: `${user.name} (${user.department})`, text },
+              { id: `c-${Date.now()}`, author: `${user.name} (${user.department})`, authorEmail: user.email, text },
             ],
           }
         : p
     );
+    logSiteActivity({
+      action: 'comment',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: targetPost?.title || req.params.id,
+      detail: `Commented on post "${targetPost?.title || req.params.id}": ${text.slice(0, 100)}`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('posts');
     return res.json({ ok: true, state: buildScopedStateForUser(user) });
@@ -2511,18 +3211,29 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     if (!query && department === 'All' && category === 'All') {
       return res.json({ ok: true });
     }
+    const label = query || `[Filter] Dept: ${department}, Cat: ${category}`;
     campusState.searchLogs = [
       {
         id: `srch-${Date.now()}`,
         userName: user.name,
         userEmail: user.email,
-        query: query || `[Filter] Dept: ${department}, Cat: ${category}`,
+        query: label,
         department,
         category,
         timestamp: nowStamp(),
       },
       ...campusState.searchLogs,
     ].slice(0, 150);
+    logSiteActivity({
+      action: 'search',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target: label,
+      detail: `Searched "${label}" (Dept: ${department}, Cat: ${category}).`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     return res.json({ ok: true });
   });
@@ -2537,40 +3248,105 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
   });
 
   app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
     const target = String(req.body?.target || '').trim();
     const reason = String(req.body?.reason || '').trim();
     if (!target || !reason) return res.status(400).json({ ok: false, error: 'Target and reason required.' });
     campusState.reports = [{ id: `rep-${Date.now()}`, target, reason, status: 'Open' }, ...campusState.reports];
+    logSiteActivity({
+      action: 'report',
+      actorEmail: user.email,
+      actorName: user.name,
+      actorDept: user.department,
+      target,
+      detail: `Filed moderation report on "${target}": ${reason}`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     return res.json({ ok: true });
   });
 
-  app.post('/api/reports/:id/resolve', requireAdmin, (_req: AuthedRequest, res) => {
+  app.post('/api/reports/:id/resolve', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const report = campusState.reports.find((r) => r.id === req.params.id);
     campusState.reports = campusState.reports.map((r) =>
-      r.id === _req.params.id ? { ...r, status: 'Resolved' } : r
+      r.id === req.params.id ? { ...r, status: 'Resolved' } : r
     );
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: report?.target || req.params.id,
+      detail: `Main Creator resolved moderation report "${report?.target || req.params.id}".`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
-    return res.json({ ok: true });
+    return res.json({ ok: true, reports: campusState.reports, state: buildScopedStateForUser(actor) });
   });
 
   app.post('/api/categories', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
     const trimmed = String(req.body?.name || '').trim();
     if (!trimmed) return res.status(400).json({ ok: false, error: 'Category name is required.' });
     if (!campusState.categories.includes(trimmed)) {
       campusState.categories = [...campusState.categories, trimmed];
+      logSiteActivity({
+        action: 'admin_action',
+        actorEmail: actor.email,
+        actorName: actor.name,
+        actorDept: actor.department,
+        target: trimmed,
+        detail: `Main Creator added category "${trimmed}".`,
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
       persistState();
       broadcastUpdate('categories');
     }
-    return res.json({ ok: true, state: buildScopedStateForUser(req.authUser!) });
+    return res.json({ ok: true, state: buildScopedStateForUser(actor) });
+  });
+
+  app.delete('/api/categories/:name', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const targetName = decodeURIComponent(String(req.params.name || '')).trim();
+    if (!targetName) return res.status(400).json({ ok: false, error: 'Category name is required.' });
+    campusState.categories = campusState.categories.filter((c) => c !== targetName);
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: targetName,
+      detail: `Main Creator deleted category "${targetName}".`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
+    persistState();
+    broadcastUpdate('categories');
+    return res.json({ ok: true, state: buildScopedStateForUser(actor) });
   });
 
   app.post('/api/announcement', requireAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
     const text = String(req.body?.text || '').trim();
     if (!text) return res.status(400).json({ ok: false, error: 'Announcement text is required.' });
     campusState.announcement = text;
+    logSiteActivity({
+      action: 'admin_action',
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorDept: actor.department,
+      target: 'Announcement Banner',
+      detail: `Main Creator updated campus announcement banner.`,
+      ip: extractClientIp(req),
+      deviceLabel: extractDeviceLabel(req),
+    });
     persistState();
     broadcastUpdate('announcement');
-    return res.json({ ok: true, state: buildScopedStateForUser(req.authUser!) });
+    return res.json({ ok: true, state: buildScopedStateForUser(actor) });
   });
 
   // --- AI Routes (Server-side Gemini API) ---
@@ -3009,6 +3785,17 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     try {
       const ports = Array.isArray(req.body?.ports) ? req.body.ports.map((p: unknown) => Number(p)) : undefined;
       const result = await runFirewallDiagnostic({ target, ports, user });
+      logSiteActivity({
+        action: 'network_diagnostic',
+        actorEmail: user.email,
+        actorName: user.name,
+        actorDept: user.department,
+        target,
+        detail: `Ran Firewall Diagnostic on ${target} -> ${result.status}.`,
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
+      persistState();
       return res.json({ ok: true, result, summary: getDashboardSummaryForUser(user) });
     } catch (err) {
       if (err instanceof TargetSecurityError) {
@@ -3041,6 +3828,17 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       const resolver =
         req.body?.resolver === 'google' || req.body?.resolver === 'quad9' ? req.body.resolver : 'cloudflare';
       const result = await runDnsResolution({ domain, recordTypes, resolver, user });
+      logSiteActivity({
+        action: 'network_diagnostic',
+        actorEmail: user.email,
+        actorName: user.name,
+        actorDept: user.department,
+        target: domain,
+        detail: `Ran DNS Lookup on ${domain} via ${resolver} -> ${result.status}.`,
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
+      persistState();
       return res.json({ ok: true, result, summary: getDashboardSummaryForUser(user) });
     } catch (err) {
       if (err instanceof TargetSecurityError) {
@@ -3075,6 +3873,17 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         recordType: recordType as Parameters<typeof runDnsPerformance>[0]['recordType'],
         user,
       });
+      logSiteActivity({
+        action: 'network_diagnostic',
+        actorEmail: user.email,
+        actorName: user.name,
+        actorDept: user.department,
+        target: domain,
+        detail: `Ran DNS Performance Benchmark on ${domain} (${recordType}).`,
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
+      persistState();
       return res.json({ ok: true, result, summary: getDashboardSummaryForUser(user) });
     } catch (err) {
       if (err instanceof TargetSecurityError) {
@@ -3145,7 +3954,19 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
 
   app.patch('/api/network/admin/config', requireNetworkAdmin, (req: AuthedRequest, res) => {
     try {
+      const actor = req.authUser!;
       const config = updateAdminConfig(req.body || {});
+      logSiteActivity({
+        action: 'admin_action',
+        actorEmail: actor.email,
+        actorName: actor.name,
+        actorDept: actor.department,
+        target: 'Network Diagnostics Config',
+        detail: `Main Creator updated network security diagnostic settings.`,
+        ip: extractClientIp(req),
+        deviceLabel: extractDeviceLabel(req),
+      });
+      persistState();
       return res.json({ ok: true, config, overview: getAdminOverview() });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to update network diagnostics config.';

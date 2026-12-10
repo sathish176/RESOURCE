@@ -20,9 +20,10 @@ import {
   Scale,
   X,
   Megaphone,
+  Crown,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { DEPARTMENTS, formatWhatsAppLink, getCreatorByEmail } from '../data/mockData';
+import { DEPARTMENTS, formatWhatsAppLink, isMainCreatorEmail } from '../data/mockData';
 import ResourceCard from '../components/ResourceCard';
 import PaymentCheckoutModal from '../components/PaymentCheckoutModal';
 import MediationHub from '../components/MediationHub';
@@ -164,21 +165,11 @@ export default function DashboardPage({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-black text-white">{user.name}</h1>
-              {(() => {
-                const creator = getCreatorByEmail(user.email);
-                if (!creator) return null;
-                return (
-                  <span
-                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
-                      creator.role === 'Main Creator'
-                        ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
-                        : 'bg-purple-500/20 border-purple-400/40 text-purple-200'
-                    }`}
-                  >
-                    {creator.role}
-                  </span>
-                );
-              })()}
+              {isMainCreatorEmail(user.email) && (
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold border bg-amber-500/20 border-amber-400/40 text-amber-200 inline-flex items-center gap-1">
+                  <Crown className="w-3 h-3 text-amber-300" /> Main Creator
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1053,20 +1044,14 @@ export default function DashboardPage({
           <div className="space-y-2 text-xs">
             {leaderboardMembers.map((entry, idx) => {
               const isMe = entry.email.toLowerCase() === user.email.toLowerCase();
-              const creator = getCreatorByEmail(entry.email);
+              const isEntryMainCreator = isMainCreatorEmail(entry.email);
               return (
                 <div key={entry.id} className="flex justify-between items-center gap-2 py-1.5 border-b border-white/5">
                   <span className="text-slate-200 flex flex-wrap items-center gap-1.5">
                     #{idx + 1} {entry.name} {isMe ? '(You)' : ''} ({entry.department})
-                    {creator && (creator.role === 'Main Creator' || isMe) && (
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold border ${
-                          creator.role === 'Main Creator'
-                            ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
-                            : 'bg-purple-500/20 border-purple-400/40 text-purple-200'
-                        }`}
-                      >
-                        {creator.role}
+                    {isEntryMainCreator && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full font-bold border bg-amber-500/20 border-amber-400/40 text-amber-200">
+                        Main Creator
                       </span>
                     )}
                   </span>

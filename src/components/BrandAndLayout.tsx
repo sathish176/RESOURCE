@@ -27,6 +27,7 @@ import {
   UserCheck,
   Award,
   Loader2,
+  Activity,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
@@ -74,7 +75,6 @@ export function BrandLogo({ size = 'md', compact = false }: { size?: 'md' | 'lg'
 export function Navbar() {
   const {
     user,
-    isCreator,
     isMainCreator,
     wishlist,
     notifications,
@@ -305,24 +305,26 @@ export function Navbar() {
 
             {user ? (
               <div className="flex items-center gap-1 sm:gap-1.5 relative shrink-0">
-                {isMainCreator ? (
-                  <Link
-                    to="/admin"
-                    className="flex items-center gap-1 px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-full text-[10px] sm:text-xs font-bold border bg-amber-500/20 border-amber-400/50 text-amber-200 hover:bg-amber-500/30 transition whitespace-nowrap shrink-0"
-                    title="Main Creator Controls & Activity Logs"
-                  >
-                    <Crown className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
-                    <span>Main Creator</span>
-                  </Link>
-                ) : isCreator ? (
-                  <span
-                    className="flex items-center gap-1 px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-full text-[10px] sm:text-xs font-bold border bg-purple-500/20 border-purple-400/50 text-purple-200 whitespace-nowrap shrink-0"
-                    title="RE:SOURCE Co-Creator Account"
-                  >
-                    <Sparkles className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-purple-300 shrink-0" />
-                    <span>Co-Creator</span>
-                  </span>
-                ) : null}
+                {isMainCreator && (
+                  <>
+                    <Link
+                      to="/activity-monitor"
+                      className="hidden sm:inline-flex items-center gap-1 px-2 py-1 sm:py-1.5 rounded-full text-[10px] sm:text-xs font-bold border bg-teal-500/15 border-teal-400/40 text-teal-200 hover:bg-teal-500/25 transition whitespace-nowrap shrink-0"
+                      title="Live Activity Monitor (Main Creator Only)"
+                    >
+                      <Activity className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-teal-300 shrink-0" />
+                      <span>Activity Monitor</span>
+                    </Link>
+                    <Link
+                      to="/admin"
+                      className="flex items-center gap-1 px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-full text-[10px] sm:text-xs font-bold border bg-amber-500/20 border-amber-400/50 text-amber-200 hover:bg-amber-500/30 transition whitespace-nowrap shrink-0"
+                      title="Main Creator Controls & Admin Portal"
+                    >
+                      <Crown className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
+                      <span>Main Creator</span>
+                    </Link>
+                  </>
+                )}
 
                 <div className="relative">
                   <button
@@ -366,10 +368,6 @@ export function Navbar() {
                           {isMainCreator ? (
                             <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-[10px] font-bold text-amber-200 shrink-0 flex items-center gap-1">
                               <Crown className="w-3 h-3" /> Main Creator
-                            </span>
-                          ) : isCreator ? (
-                            <span className="px-2 py-0.5 rounded-full bg-purple-500/25 border border-purple-400/45 text-[10px] font-bold text-purple-200 shrink-0 flex items-center gap-1">
-                              <Sparkles className="w-3 h-3" /> Co-Creator
                             </span>
                           ) : (
                             <span className="px-2 py-0.5 rounded-full bg-teal-500/20 border border-teal-400/40 text-[10px] font-bold text-teal-200 shrink-0 flex items-center gap-1">
@@ -425,16 +423,28 @@ export function Navbar() {
                             <ArrowRight className="w-3.5 h-3.5" />
                           </Link>
                           {isMainCreator && (
-                            <Link
-                              to="/admin"
-                              onClick={() => setAccountOpen(false)}
-                              className="w-full py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/35 text-amber-200 font-bold flex items-center justify-between transition"
-                            >
-                              <span className="flex items-center gap-1.5">
-                                <Crown className="w-3.5 h-3.5" /> Main Creator · Edit Accounts &amp; Logs
-                              </span>
-                              <ArrowRight className="w-3.5 h-3.5" />
-                            </Link>
+                            <>
+                              <Link
+                                to="/activity-monitor"
+                                onClick={() => setAccountOpen(false)}
+                                className="w-full py-2 px-3 rounded-xl bg-teal-500/20 hover:bg-teal-500/35 border border-teal-400/35 text-teal-200 font-bold flex items-center justify-between transition"
+                              >
+                                <span className="flex items-center gap-1.5">
+                                  <Activity className="w-3.5 h-3.5" /> Activity Monitor (Live)
+                                </span>
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </Link>
+                              <Link
+                                to="/admin"
+                                onClick={() => setAccountOpen(false)}
+                                className="w-full py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/35 text-amber-200 font-bold flex items-center justify-between transition"
+                              >
+                                <span className="flex items-center gap-1.5">
+                                  <Crown className="w-3.5 h-3.5" /> Main Creator Admin Portal
+                                </span>
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </Link>
+                            </>
                           )}
                           <button
                             type="button"
@@ -499,7 +509,12 @@ export function Navbar() {
                   { label: 'Need It? Board', to: '/requests' },
                   { label: 'Wishlist', to: '/dashboard?tab=wishlist' },
                   { label: 'Dashboard', to: '/dashboard' },
-                  ...(isMainCreator ? [{ label: 'Main Creator Portal', to: '/admin' }] : []),
+                  ...(isMainCreator
+                    ? [
+                        { label: 'Main Creator Portal', to: '/admin' },
+                        { label: 'Activity Monitor', to: '/activity-monitor' },
+                      ]
+                    : []),
                 ].map((item) => (
                   <Link
                     key={item.label}
@@ -1163,6 +1178,9 @@ export function PsgLoginGate() {
             </a>
           </div>
         </div>
+        <div className="max-w-6xl mx-auto mt-4 pt-3 border-t border-white/10 text-center text-[11px] text-slate-400">
+          Activity on this site is logged for security and moderation.
+        </div>
       </footer>
     </div>
   );
@@ -1214,6 +1232,7 @@ export function ToastBanner() {
 }
 
 export function Footer() {
+  const { isMainCreator } = useApp();
   return (
     <footer className="border-t border-purple-500/20 bg-[#050410] pt-14 pb-8 px-4 sm:px-6 lg:px-8 mt-20">
       <div className="max-w-7xl mx-auto grid grid-cols-2 md:grid-cols-5 gap-8 pb-10 border-b border-white/10">
@@ -1259,7 +1278,12 @@ export function Footer() {
           <ul className="space-y-2 text-sm text-slate-400">
             <li><Link to="/impact" className="hover:text-white">About Us</Link></li>
             <li><Link to="/community" className="hover:text-white">Help Centre &amp; Contact</Link></li>
-            <li><Link to="/admin" className="hover:text-white">Main Creator Portal</Link></li>
+            {isMainCreator && (
+              <>
+                <li><Link to="/admin" className="hover:text-amber-200 text-amber-300">Main Creator Portal</Link></li>
+                <li><Link to="/activity-monitor" className="hover:text-teal-200 text-teal-300">Activity Monitor</Link></li>
+              </>
+            )}
             <li><Link to="/impact#policy" className="hover:text-white">Privacy Policy &amp; Terms</Link></li>
           </ul>
         </div>
@@ -1302,6 +1326,7 @@ export function Footer() {
 
       <div className="max-w-7xl mx-auto pt-5 flex flex-col sm:flex-row justify-between items-center gap-3 text-xs text-slate-500">
         <p>© {new Date().getFullYear()} RE:SOURCE · {COLLEGE_INFO.name}.</p>
+        <p className="text-slate-400 text-center">Activity on this site is logged for security and moderation.</p>
         <p className="text-purple-300 font-semibold italic">&ldquo;Every Resource Deserves a Second Chance.&rdquo;</p>
       </div>
     </footer>

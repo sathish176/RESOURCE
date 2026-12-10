@@ -21,7 +21,7 @@ export interface CreatorInfo {
 
 export const MAIN_CREATOR: CreatorInfo = {
   name: 'SATHISHWARAN N',
-  email: '26c142@psgitech.ac.in',
+  email: '24c142@psgitech.ac.in',
   role: 'Main Creator',
 };
 

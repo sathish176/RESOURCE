@@ -1,10 +1,26 @@
 import React, { useState } from 'react';
-import { Heart, MessageCircle, Send, ShieldAlert, Ban } from 'lucide-react';
+import { Heart, MessageCircle, Send, ShieldAlert, Ban, Crown, Pencil, Trash2, Check, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { DEPARTMENTS } from '../data/mockData';
+import { DEPARTMENTS, isMainCreatorEmail, MAIN_CREATOR } from '../data/mockData';
 
 export default function CommunityPage() {
-  const { posts, addPost, likePost, addComment, messages, sendMessage, addReport, blockUser, blockedUsers, leaderboard, user } = useApp();
+  const {
+    posts,
+    addPost,
+    likePost,
+    addComment,
+    editPost,
+    deletePost,
+    deleteComment,
+    messages,
+    sendMessage,
+    addReport,
+    blockUser,
+    blockedUsers,
+    leaderboard,
+    user,
+    isMainCreator,
+  } = useApp();
   const [channel, setChannel] = useState('All');
   const [postForm, setPostForm] = useState({
     title: '',
@@ -13,6 +29,8 @@ export default function CommunityPage() {
     type: 'Academic Discussions',
   });
   const [commentMap, setCommentMap] = useState<Record<string, string>>({});
+  const [editingPostId, setEditingPostId] = useState<string | null>(null);
+  const [editPostForm, setEditPostForm] = useState({ title: '', body: '' });
   const peerOptions = leaderboard
     .filter((a) => a.email.toLowerCase() !== user?.email.toLowerCase())
     .map((a) => `${a.name} (${a.department})`);
@@ -24,6 +42,10 @@ export default function CommunityPage() {
       !blockedUsers.includes(p.author) &&
       (channel === 'All' || p.channel === channel || p.department === channel)
   );
+
+  const isMainAuthor = (authorEmail?: string, authorName?: string) =>
+    isMainCreatorEmail(authorEmail) ||
+    (Boolean(authorName) && authorName!.trim().toUpperCase().startsWith(MAIN_CREATOR.name.toUpperCase()));
 
   return (
     <div className="pt-28 pb-16 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid lg:grid-cols-12 gap-8">
@@ -112,61 +134,157 @@ export default function CommunityPage() {
         ) : (
           visiblePosts.map((p) => (
             <div key={p.id} className="glass-card rounded-2xl p-5 space-y-3">
-            <div className="flex justify-between text-xs text-purple-300">
-              <span>
-                <strong>{p.author}</strong> ({p.department}) · {p.channel} · {p.type}
-              </span>
-              <span className="text-slate-400">{p.createdAt}</span>
-            </div>
-            <h3 className="font-bold text-white">{p.title}</h3>
-            <p className="text-sm text-slate-300">{p.body}</p>
-            <div className="flex items-center gap-4 text-xs text-slate-400 pt-1">
-              <button type="button" onClick={() => likePost(p.id)} className="flex items-center gap-1 hover:text-pink-400">
-                <Heart className="w-3.5 h-3.5" /> {p.likes}
-              </button>
-              <span className="flex items-center gap-1">
-                <MessageCircle className="w-3.5 h-3.5" /> {p.comments.length}
-              </span>
-              <button
-                type="button"
-                onClick={() => blockUser(p.author)}
-                className="ml-auto flex items-center gap-1 hover:text-amber-300"
-              >
-                <Ban className="w-3 h-3" /> Mute
-              </button>
-              <button
-                type="button"
-                onClick={() => addReport(p.title, 'Community moderation flag')}
-                className="flex items-center gap-1 hover:text-rose-400"
-              >
-                <ShieldAlert className="w-3 h-3" /> Report
-              </button>
-            </div>
-            {p.comments.map((c) => (
-              <div key={c.id} className="p-2.5 rounded-xl bg-white/5 text-xs text-slate-300">
-                <strong className="text-teal-300">{c.author}:</strong> {c.text}
+              <div className="flex flex-wrap justify-between items-center gap-2 text-xs text-purple-300">
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <strong className="text-white">{p.author}</strong>
+                  {isMainAuthor(p.authorEmail, p.author) && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-[10px] font-bold text-amber-200 inline-flex items-center gap-1">
+                      <Crown className="w-2.5 h-2.5 text-amber-300" /> Main Creator
+                    </span>
+                  )}
+                  <span>
+                    ({p.department}) · {p.channel} · {p.type}
+                  </span>
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-400">{p.createdAt}</span>
+                  {isMainCreator && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingPostId(editingPostId === p.id ? null : p.id);
+                          setEditPostForm({ title: p.title, body: p.body });
+                        }}
+                        className="p-1 rounded bg-purple-500/20 text-purple-200 hover:bg-purple-500/35"
+                        title="Edit post (Main Creator)"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deletePost(p.id)}
+                        className="p-1 rounded bg-rose-500/20 text-rose-300 hover:bg-rose-500/35"
+                        title="Delete post (Main Creator)"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
-            ))}
-            <div className="flex gap-2">
-              <input
-                value={commentMap[p.id] || ''}
-                onChange={(e) => setCommentMap({ ...commentMap, [p.id]: e.target.value })}
-                placeholder="Write a reply..."
-                className="flex-1 px-3 py-1.5 rounded-xl bg-[#0A081C] border border-white/10 text-xs text-white"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  addComment(p.id, commentMap[p.id] || '');
-                  setCommentMap({ ...commentMap, [p.id]: '' });
-                }}
-                className="px-3 py-1.5 rounded-xl bg-purple-600 text-xs font-bold text-white"
-              >
-                Reply
-              </button>
+
+              {editingPostId === p.id && isMainCreator ? (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const ok = await editPost(p.id, editPostForm);
+                    if (ok) setEditingPostId(null);
+                  }}
+                  className="space-y-2 p-3 rounded-xl bg-white/5 border border-amber-400/30 text-xs"
+                >
+                  <input
+                    required
+                    value={editPostForm.title}
+                    onChange={(e) => setEditPostForm({ ...editPostForm, title: e.target.value })}
+                    className="w-full px-3 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white"
+                  />
+                  <textarea
+                    required
+                    rows={2}
+                    value={editPostForm.body}
+                    onChange={(e) => setEditPostForm({ ...editPostForm, body: e.target.value })}
+                    className="w-full px-3 py-1.5 rounded-lg bg-[#0A081C] border border-white/15 text-white"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingPostId(null)}
+                      className="px-2.5 py-1 rounded-lg bg-white/10 text-slate-300 flex items-center gap-1"
+                    >
+                      <X className="w-3 h-3" /> Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-3 py-1 rounded-lg gradient-btn text-white font-bold flex items-center gap-1"
+                    >
+                      <Check className="w-3 h-3" /> Save
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <>
+                  <h3 className="font-bold text-white">{p.title}</h3>
+                  <p className="text-sm text-slate-300">{p.body}</p>
+                </>
+              )}
+
+              <div className="flex items-center gap-4 text-xs text-slate-400 pt-1">
+                <button type="button" onClick={() => likePost(p.id)} className="flex items-center gap-1 hover:text-pink-400">
+                  <Heart className="w-3.5 h-3.5" /> {p.likes}
+                </button>
+                <span className="flex items-center gap-1">
+                  <MessageCircle className="w-3.5 h-3.5" /> {p.comments.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => blockUser(p.author)}
+                  className="ml-auto flex items-center gap-1 hover:text-amber-300"
+                >
+                  <Ban className="w-3 h-3" /> Mute
+                </button>
+                <button
+                  type="button"
+                  onClick={() => addReport(p.title, 'Community moderation flag')}
+                  className="flex items-center gap-1 hover:text-rose-400"
+                >
+                  <ShieldAlert className="w-3 h-3" /> Report
+                </button>
+              </div>
+              {p.comments.map((c) => (
+                <div key={c.id} className="p-2.5 rounded-xl bg-white/5 text-xs text-slate-300 flex items-center justify-between gap-2">
+                  <div>
+                    <strong className="text-teal-300">{c.author}</strong>
+                    {isMainAuthor(c.authorEmail, c.author) && (
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-[9px] font-bold text-amber-200 inline-flex items-center gap-0.5">
+                        <Crown className="w-2.5 h-2.5 text-amber-300" /> Main Creator
+                      </span>
+                    )}
+                    <span>: {c.text}</span>
+                  </div>
+                  {isMainCreator && (
+                    <button
+                      type="button"
+                      onClick={() => void deleteComment(p.id, c.id)}
+                      className="text-rose-400 hover:text-rose-300 shrink-0"
+                      title="Delete comment (Main Creator)"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              ))}
+              <div className="flex gap-2">
+                <input
+                  value={commentMap[p.id] || ''}
+                  onChange={(e) => setCommentMap({ ...commentMap, [p.id]: e.target.value })}
+                  placeholder="Write a reply..."
+                  className="flex-1 px-3 py-1.5 rounded-xl bg-[#0A081C] border border-white/10 text-xs text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    addComment(p.id, commentMap[p.id] || '');
+                    setCommentMap({ ...commentMap, [p.id]: '' });
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-purple-600 text-xs font-bold text-white"
+                >
+                  Reply
+                </button>
+              </div>
             </div>
-          </div>
-        )))}
+          ))
+        )}
       </div>
 
       {/* Right: Direct Messaging */}

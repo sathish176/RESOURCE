@@ -17,16 +17,22 @@ import {
   Activity,
   Laptop,
   Shield,
+  Ban,
+  MessageSquare,
+  Scale,
+  Eye,
 } from 'lucide-react';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
 import { useApp, readJsonSafe } from '../context/AppContext';
-import { ALL_CREATORS, DEPARTMENTS, getCreatorByEmail, MAIN_CREATOR } from '../data/mockData';
+import { ALL_CREATORS, DEPARTMENTS, isMainCreatorEmail, MAIN_CREATOR } from '../data/mockData';
 import type {
   AcademicYear,
   ActiveSessionInfo,
   CampusTransaction,
+  CommunityPost,
   DepartmentCode,
   LoginEvent,
+  MediationCase,
   ModerationReport,
   PublicMetrics,
   RegisteredAccount,
@@ -43,6 +49,8 @@ interface AdminAnalyticsPayload {
   searchLogs: SearchLog[];
   transactions: CampusTransaction[];
   reports: ModerationReport[];
+  mediationCases?: MediationCase[];
+  posts?: CommunityPost[];
   pendingResets?: Array<{ email: string; code: string; requestedAt: string }>;
 }
 
@@ -56,7 +64,10 @@ export default function AdminPage() {
     resources,
     categories,
     addCategory,
+    deleteCategory,
     transactions: contextTransactions,
+    posts: contextPosts,
+    mediationCases: contextMediations,
     resolveReport,
     announcement,
     updateAnnouncement,
@@ -64,7 +75,12 @@ export default function AdminPage() {
     updateResourceStatus,
     deleteResource,
     updateAccountDetails,
-    showToast,
+    toggleBanUser,
+    deleteUserAccount,
+    adminUpdateTransaction,
+    adminUpdateMediation,
+    editPost,
+    deletePost,
   } = useApp();
 
   const [analytics, setAnalytics] = useState<AdminAnalyticsPayload | null>(null);
@@ -73,6 +89,10 @@ export default function AdminPage() {
   const [newAnnounce, setNewAnnounce] = useState(announcement);
   const [newCategory, setNewCategory] = useState('');
   const [editingEmail, setEditingEmail] = useState<string | null>(null);
+  const [confirmDeleteEmail, setConfirmDeleteEmail] = useState<string | null>(null);
+  const [editingPostId, setEditingPostId] = useState<string | null>(null);
+  const [editPostForm, setEditPostForm] = useState<{ title: string; body: string }>({ title: '', body: '' });
+  const [mediationDrafts, setMediationDrafts] = useState<Record<string, { status: MediationCase['status']; fine: string; note: string }>>({});
   const [editAccForm, setEditAccForm] = useState<{
     name: string;
     regNo: string;
@@ -108,6 +128,8 @@ export default function AdminPage() {
         searchLogs?: SearchLog[];
         transactions?: CampusTransaction[];
         reports?: ModerationReport[];
+        mediationCases?: MediationCase[];
+        posts?: CommunityPost[];
         pendingResets?: Array<{ email: string; code: string; requestedAt: string }>;
       }>(resp);
       if (!resp.ok || !data?.ok || !data.metrics) {
@@ -122,6 +144,8 @@ export default function AdminPage() {
           searchLogs: data.searchLogs || [],
           transactions: data.transactions || [],
           reports: data.reports || [],
+          mediationCases: data.mediationCases || [],
+          posts: data.posts || [],
           pendingResets: data.pendingResets || [],
         });
       }
@@ -201,6 +225,8 @@ export default function AdminPage() {
   const searchLogs = analytics?.searchLogs || [];
   const transactions = analytics?.transactions || contextTransactions;
   const reports = analytics?.reports || [];
+  const mediationCases = analytics?.mediationCases || contextMediations;
+  const communityPosts = analytics?.posts || contextPosts;
   const metrics = analytics?.metrics || publicMetrics;
 
   const totalVisits = visitLogs.reduce((acc, v) => acc + v.visitCount, 0);
@@ -219,6 +245,12 @@ export default function AdminPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <Link
+            to="/activity-monitor"
+            className="px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-xs font-bold text-amber-200 flex items-center gap-1.5"
+          >
+            <Eye className="w-3.5 h-3.5" /> Live Activity Monitor
+          </Link>
           <Link
             to="/network-security/admin"
             className="px-3.5 py-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-xs font-bold text-sky-200 flex items-center gap-1.5"
@@ -367,21 +399,11 @@ export default function AdminPage() {
                     <p className="font-bold text-white flex flex-wrap items-center gap-1.5">
                       <span>{v.name}</span>
                       <span className="text-purple-300">({v.department})</span>
-                      {(() => {
-                        const creator = getCreatorByEmail(v.email);
-                        if (!creator) return null;
-                        return (
-                          <span
-                            className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
-                              creator.role === 'Main Creator'
-                                ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
-                                : 'bg-purple-500/20 border-purple-400/40 text-purple-200'
-                            }`}
-                          >
-                            {creator.role}
-                          </span>
-                        );
-                      })()}
+                      {isMainCreatorEmail(v.email) && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full font-bold border bg-amber-500/20 border-amber-400/40 text-amber-200 inline-flex items-center gap-1">
+                          <Crown className="w-2.5 h-2.5" /> Main Creator
+                        </span>
+                      )}
                     </p>
                     <p className="text-teal-300 font-mono-num">{v.email}</p>
                     {(v.phone || v.whatsapp) && (
@@ -472,9 +494,43 @@ export default function AdminPage() {
                     {tx.paymentStatus ? `· [${tx.paymentStatus}]` : ''}
                   </p>
                 )}
-                <div className="flex justify-between items-center text-[11px] pt-1">
+                <div className="flex flex-wrap justify-between items-center gap-2 text-[11px] pt-1">
                   <span className="text-amber-200 font-semibold">{tx.status}</span>
-                  <span className="text-slate-500 font-mono-num">{tx.date}</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await adminUpdateTransaction(tx.id, { status: 'Completed' });
+                        if (ok) void fetchAnalytics();
+                      }}
+                      className="px-2 py-0.5 rounded bg-teal-500/20 hover:bg-teal-500/35 text-teal-200 font-semibold"
+                    >
+                      Mark Completed
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await adminUpdateTransaction(tx.id, { status: 'Cancelled' });
+                        if (ok) void fetchAnalytics();
+                      }}
+                      className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 font-semibold"
+                    >
+                      Cancel
+                    </button>
+                    {tx.damageFineStatus === 'Fine Charged' && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await adminUpdateTransaction(tx.id, { damageFineStatus: 'None' });
+                          if (ok) void fetchAnalytics();
+                        }}
+                        className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 font-semibold"
+                      >
+                        Clear Fine
+                      </button>
+                    )}
+                    <span className="text-slate-500 font-mono-num">{tx.date}</span>
+                  </div>
                 </div>
               </div>
             ))}
@@ -531,6 +587,26 @@ export default function AdminPage() {
               <Plus className="w-4 h-4" /> Add
             </button>
           </div>
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {categories.map((cat) => (
+              <span
+                key={cat}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0A081C] border border-purple-400/25 text-[11px] text-slate-200"
+              >
+                {cat}
+                {categories.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => void deleteCategory(cat)}
+                    title={`Delete ${cat}`}
+                    className="text-rose-300 hover:text-rose-200"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -555,29 +631,26 @@ export default function AdminPage() {
           ) : (
             registeredAccounts.map((acc) => {
               const isEditingThis = editingEmail === acc.email && editAccForm;
+              const isMainAcc = isMainCreatorEmail(acc.email);
+              const isConfirmingDelete = confirmDeleteEmail === acc.email;
               return (
-                <div key={acc.email} className="p-3 rounded-xl bg-[#0A081C] border border-white/10 space-y-3 text-xs">
+                <div key={acc.email} className={`p-3 rounded-xl bg-[#0A081C] border space-y-3 text-xs ${acc.banned ? 'border-rose-500/40' : 'border-white/10'}`}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <p className="font-bold text-white flex flex-wrap items-center gap-1.5">
                         <span>
                           {acc.name} ({acc.department} · {acc.academicYear})
                         </span>
-                        {(() => {
-                          const creator = getCreatorByEmail(acc.email);
-                          if (!creator) return null;
-                          return (
-                            <span
-                              className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
-                                creator.role === 'Main Creator'
-                                  ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
-                                  : 'bg-purple-500/20 border-purple-400/40 text-purple-200'
-                              }`}
-                            >
-                              {creator.role}
-                            </span>
-                          );
-                        })()}
+                        {isMainAcc && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full font-bold border bg-amber-500/20 border-amber-400/40 text-amber-200 inline-flex items-center gap-1">
+                            <Crown className="w-2.5 h-2.5" /> Main Creator
+                          </span>
+                        )}
+                        {acc.banned && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full font-bold border bg-rose-500/20 border-rose-400/40 text-rose-200">
+                            BANNED
+                          </span>
+                        )}
                       </p>
                       <p className="text-slate-400 font-mono-num">
                         {acc.email} · Reg: {acc.regNo} · {acc.greenPoints} GP
@@ -585,6 +658,9 @@ export default function AdminPage() {
                       <p className="text-[11px] text-teal-300 font-mono-num">
                         Ph: {acc.phone} · WA: {acc.whatsapp}
                       </p>
+                      {acc.banned && acc.banReason && (
+                        <p className="text-[11px] text-rose-300 mt-0.5">Reason: {acc.banReason}</p>
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <button
@@ -593,7 +669,7 @@ export default function AdminPage() {
                         className="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/35 text-purple-200 font-bold flex items-center gap-1"
                       >
                         {isEditingThis ? <X className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
-                        {isEditingThis ? 'Close' : 'Edit Details'}
+                        {isEditingThis ? 'Close' : 'Edit'}
                       </button>
                       <button
                         type="button"
@@ -601,12 +677,66 @@ export default function AdminPage() {
                           const ok = await updateAccountDetails(acc.email, { verified: !acc.verified });
                           if (ok) void fetchAnalytics();
                         }}
-                        className={`px-3 py-1.5 rounded-lg font-bold ${
+                        className={`px-2.5 py-1.5 rounded-lg font-bold ${
                           acc.verified ? 'bg-teal-500/20 text-teal-300' : 'bg-amber-500/20 text-amber-300'
                         }`}
                       >
-                        {acc.verified ? 'Verified' : 'Verify Student'}
+                        {acc.verified ? 'Verified' : 'Verify'}
                       </button>
+                      {!isMainAcc && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const ok = await toggleBanUser(
+                                acc.email,
+                                !acc.banned,
+                                !acc.banned ? 'Suspended by Main Creator' : ''
+                              );
+                              if (ok) void fetchAnalytics();
+                            }}
+                            className={`px-2.5 py-1.5 rounded-lg font-bold flex items-center gap-1 ${
+                              acc.banned
+                                ? 'bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200'
+                                : 'bg-rose-500/20 hover:bg-rose-500/35 text-rose-200'
+                            }`}
+                          >
+                            <Ban className="w-3 h-3" />
+                            {acc.banned ? 'Unban' : 'Ban'}
+                          </button>
+                          {isConfirmingDelete ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const ok = await deleteUserAccount(acc.email);
+                                  setConfirmDeleteEmail(null);
+                                  if (ok) void fetchAnalytics();
+                                }}
+                                className="px-2 py-1.5 rounded-lg bg-rose-600 text-white font-bold"
+                              >
+                                Confirm Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteEmail(null)}
+                                className="px-2 py-1.5 rounded-lg bg-white/10 text-slate-300"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteEmail(acc.email)}
+                              title="Delete account"
+                              className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -813,6 +943,183 @@ export default function AdminPage() {
                 </div>
               </div>
             ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Main Creator Mediation Cases & Community Posts Moderation */}
+      <div className="grid lg:grid-cols-2 gap-6">
+        <div className="glass-card rounded-2xl p-6 space-y-3">
+          <h2 className="font-bold text-white flex items-center gap-2">
+            <Scale className="w-4 h-4 text-amber-300" /> Mediation Cases Control ({mediationCases.length})
+          </h2>
+          <div className="space-y-2.5 max-h-80 overflow-y-auto">
+            {mediationCases.length === 0 ? (
+              <p className="text-xs text-slate-400">No active or past mediation cases.</p>
+            ) : (
+              mediationCases.map((mc) => {
+                const draft = mediationDrafts[mc.id] || {
+                  status: mc.status,
+                  fine: String(mc.agreedFineAmount ?? mc.proposedFineAmount ?? 0),
+                  note: '',
+                };
+                return (
+                  <div key={mc.id} className="p-3 rounded-xl bg-[#0A081C] border border-white/10 text-xs space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-bold text-white">{mc.resourceName}</p>
+                      <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 font-bold text-[10px]">
+                        {mc.status}
+                      </span>
+                    </div>
+                    <p className="text-slate-400">
+                      Buyer: {mc.buyerName} · Seller: {mc.sellerName} · Proposed: ₹{mc.proposedFineAmount ?? mc.agreedFineAmount ?? 0}
+                    </p>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <select
+                        value={draft.status}
+                        onChange={(e) =>
+                          setMediationDrafts((prev) => ({
+                            ...prev,
+                            [mc.id]: { ...draft, status: e.target.value as MediationCase['status'] },
+                          }))
+                        }
+                        className="px-2 py-1 rounded-lg bg-white/5 border border-white/15 text-white"
+                      >
+                        {(['Open', 'Proposed', 'Agreed', 'Paid'] as MediationCase['status'][]).map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        min={0}
+                        value={draft.fine}
+                        onChange={(e) =>
+                          setMediationDrafts((prev) => ({
+                            ...prev,
+                            [mc.id]: { ...draft, fine: e.target.value },
+                          }))
+                        }
+                        placeholder="Agreed ₹"
+                        className="px-2 py-1 rounded-lg bg-white/5 border border-white/15 text-white font-mono-num"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await adminUpdateMediation(mc.id, {
+                            status: draft.status,
+                            agreedFineAmount: Number(draft.fine) || 0,
+                            note: draft.note.trim() || undefined,
+                          });
+                          if (ok) void fetchAnalytics();
+                        }}
+                        className="px-2.5 py-1 rounded-lg gradient-btn text-white font-bold"
+                      >
+                        Update
+                      </button>
+                    </div>
+                    <input
+                      value={draft.note}
+                      onChange={(e) =>
+                        setMediationDrafts((prev) => ({
+                          ...prev,
+                          [mc.id]: { ...draft, note: e.target.value },
+                        }))
+                      }
+                      placeholder="Optional Main Creator mediation note..."
+                      className="w-full px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-200"
+                    />
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <div className="glass-card rounded-2xl p-6 space-y-3">
+          <h2 className="font-bold text-white flex items-center gap-2">
+            <MessageSquare className="w-4 h-4 text-purple-300" /> Community Posts Moderation ({communityPosts.length})
+          </h2>
+          <div className="space-y-2.5 max-h-80 overflow-y-auto">
+            {communityPosts.length === 0 ? (
+              <p className="text-xs text-slate-400">No community posts yet.</p>
+            ) : (
+              communityPosts.map((p) => (
+                <div key={p.id} className="p-3 rounded-xl bg-[#0A081C] border border-white/10 text-xs space-y-2">
+                  {editingPostId === p.id ? (
+                    <div className="space-y-2">
+                      <input
+                        value={editPostForm.title}
+                        onChange={(e) => setEditPostForm((f) => ({ ...f, title: e.target.value }))}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white/5 border border-purple-400/35 text-white font-bold"
+                      />
+                      <textarea
+                        rows={2}
+                        value={editPostForm.body}
+                        onChange={(e) => setEditPostForm((f) => ({ ...f, body: e.target.value }))}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white/5 border border-purple-400/35 text-slate-200"
+                      />
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await editPost(p.id, editPostForm);
+                            if (ok) {
+                              setEditingPostId(null);
+                              void fetchAnalytics();
+                            }
+                          }}
+                          className="px-3 py-1 rounded-lg gradient-btn text-white font-bold"
+                        >
+                          Save Post
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingPostId(null)}
+                          className="px-3 py-1 rounded-lg bg-white/10 text-slate-300"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-white truncate">{p.title}</p>
+                        <p className="text-[11px] text-slate-400">
+                          {p.author} ({p.department}) · {p.channel} · {p.comments.length} comments
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPostId(p.id);
+                            setEditPostForm({ title: p.title, body: p.body });
+                          }}
+                          className="p-1.5 rounded-lg bg-white/10 hover:bg-purple-500/25 text-purple-200"
+                          title="Edit post"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await deletePost(p.id);
+                            if (ok) void fetchAnalytics();
+                          }}
+                          className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300"
+                          title="Delete post"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
           </div>
         </div>
       </div>
