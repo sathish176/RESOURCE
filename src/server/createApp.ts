@@ -16,6 +16,7 @@ import {
   isMainCreatorEmail,
   isPsgCollegeEmail,
   MAIN_CREATOR,
+  MAIN_CREATOR_EMAILS,
 } from '../data/mockData.ts';
 import type {
   ActiveSessionInfo,
@@ -513,10 +514,12 @@ export function checkOverdueHandoversAndRentals(): boolean {
         `48h Reminder: Seller ${tx.sellerName || tx.counterpartName} has not confirmed handover for "${tx.resourceName}" after 48 hours. Contact them directly via Phone/WhatsApp.`,
         tx.buyerEmail
       );
-      pushNotification(
-        `48h Pending Handover Alert: "${tx.resourceName}" (${tx.buyerName || 'Buyer'} <-> ${tx.sellerName || tx.counterpartName}) has been waiting over 48 hours without seller response.`,
-        MAIN_CREATOR.email
-      );
+      for (const mcEmail of MAIN_CREATOR_EMAILS) {
+        pushNotification(
+          `48h Pending Handover Alert: "${tx.resourceName}" (${tx.buyerName || 'Buyer'} <-> ${tx.sellerName || tx.counterpartName}) has been waiting over 48 hours without seller response.`,
+          mcEmail
+        );
+      }
       logSiteActivity({
         action: 'payment',
         actorEmail: tx.sellerEmail || 'system@psgitech.ac.in',

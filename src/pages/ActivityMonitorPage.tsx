@@ -21,7 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp, readJsonSafe } from '../context/AppContext';
-import { MAIN_CREATOR } from '../data/mockData';
+import { MAIN_CREATOR, MAIN_CREATOR_EMAILS } from '../data/mockData';
 import type { ActiveSessionInfo, LoginEvent, PublicMetrics, SiteActivityEvent } from '../types';
 
 interface ActivityMonitorResponse {
@@ -178,7 +178,7 @@ export default function ActivityMonitorPage() {
           <p className="text-sm text-slate-300">
             Live Activity Monitoring, IP/device telemetry, and security audit logs are strictly restricted to Main Creator{' '}
             <strong className="text-amber-300">{MAIN_CREATOR.name}</strong> (
-            <code className="text-teal-300">{MAIN_CREATOR.email}</code>).
+            <code className="text-teal-300">{MAIN_CREATOR_EMAILS.join(' / ')}</code>).
           </p>
           <div className="flex flex-wrap justify-center gap-3">
             <Link

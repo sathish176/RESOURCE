@@ -25,6 +25,11 @@ export const MAIN_CREATOR: CreatorInfo = {
   role: 'Main Creator',
 };
 
+export const MAIN_CREATOR_EMAILS: string[] = [
+  '26c142@psgitech.ac.in',
+  '24c142@psgitech.ac.in',
+];
+
 export const CO_CREATORS: CreatorInfo[] = [
   { name: 'YOGITA A', email: '26c157@psgitech.ac.in', role: 'Co-Creator' },
   { name: 'TEJ S J', email: '26c154@psgitech.ac.in', role: 'Co-Creator' },
@@ -36,11 +41,13 @@ export const ALL_CREATORS: CreatorInfo[] = [MAIN_CREATOR, ...CO_CREATORS];
 
 export function isMainCreatorEmail(email?: string | null): boolean {
   if (!email) return false;
-  return email.trim().toLowerCase() === MAIN_CREATOR.email.toLowerCase();
+  const cleaned = email.trim().toLowerCase();
+  return MAIN_CREATOR_EMAILS.some((e) => e.toLowerCase() === cleaned);
 }
 
 export function isCreatorEmail(email?: string | null): boolean {
   if (!email) return false;
+  if (isMainCreatorEmail(email)) return true;
   const cleaned = email.trim().toLowerCase();
   return ALL_CREATORS.some((c) => c.email.toLowerCase() === cleaned);
 }
@@ -48,6 +55,13 @@ export function isCreatorEmail(email?: string | null): boolean {
 export function getCreatorByEmail(email?: string | null): CreatorInfo | undefined {
   if (!email) return undefined;
   const cleaned = email.trim().toLowerCase();
+  if (isMainCreatorEmail(cleaned)) {
+    return {
+      name: MAIN_CREATOR.name,
+      email: cleaned,
+      role: 'Main Creator',
+    };
+  }
   return ALL_CREATORS.find((c) => c.email.toLowerCase() === cleaned);
 }
 

@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
 import { useApp, readJsonSafe } from '../context/AppContext';
-import { ALL_CREATORS, DEPARTMENTS, isMainCreatorEmail, MAIN_CREATOR } from '../data/mockData';
+import { ALL_CREATORS, DEPARTMENTS, isMainCreatorEmail, MAIN_CREATOR, MAIN_CREATOR_EMAILS } from '../data/mockData';
 import type {
   AcademicYear,
   ActiveSessionInfo,
@@ -191,7 +191,7 @@ export default function AdminPage() {
           <p className="text-sm text-slate-300">
             Access to view all-user login analytics, member visits, search logs, buy/sell activities, and modify the website is restricted
             exclusively to the Main Creator: <strong className="text-amber-300">{MAIN_CREATOR.name}</strong> (
-            <code className="text-teal-300">{MAIN_CREATOR.email}</code>).
+            <code className="text-teal-300">{MAIN_CREATOR_EMAILS.join(' / ')}</code>).
           </p>
           <div className="p-4 rounded-2xl bg-[#0A081C] border border-white/10 text-left text-xs space-y-1.5">
             {ALL_CREATORS.map((c, idx) => (
@@ -239,7 +239,7 @@ export default function AdminPage() {
         <div>
           <p className="text-xs font-bold text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
             <Crown className="w-4 h-4" />
-            Main Creator Exclusive · {MAIN_CREATOR.name} ({MAIN_CREATOR.email})
+            Main Creator Exclusive · {user.name} ({user.email})
           </p>
           <h1 className="text-3xl font-black text-white mt-1">Main Creator Insights &amp; Website Controls</h1>
         </div>
@@ -542,7 +542,7 @@ export default function AdminPage() {
       <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-400/35 text-xs text-amber-100 flex items-center gap-2">
         <Crown className="w-4 h-4 text-amber-300 shrink-0" />
         <span>
-          <strong>Main Creator Modification Zone ({MAIN_CREATOR.name}):</strong> Only your account ({MAIN_CREATOR.email}) can edit site announcements, categories, student verifications, reports, and listings.
+          <strong>Main Creator Modification Zone ({user.name}):</strong> Only authorized Main Creator IDs ({MAIN_CREATOR_EMAILS.join(', ')}) can edit site announcements, categories, student verifications, reports, and listings.
         </span>
       </div>
 
