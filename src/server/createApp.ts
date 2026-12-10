@@ -67,7 +67,8 @@ import {
 
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 export const SESSION_COOKIE_NAME = 'resource_session';
-const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days persistent login
+const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes idle timeout
+const TOKEN_ENVELOPE_TTL_MS = 12 * 60 * 60 * 1000; // 12h max cryptographic envelope; idle timeout enforced by StoredSession & revokedTokens
 const ONLINE_WINDOW_MS = 90 * 1000; // 90 seconds active heartbeat window
 const HANDOVER_48H_MS = 48 * 60 * 60 * 1000;
 const CAMPUS_KV_KEY = 'resource:campus-state:v1';
@@ -571,11 +572,15 @@ export function pruneExpiredSessions(): boolean {
   const active: StoredSession[] = [];
   let changed = false;
 
+  const extraRevoked: Array<{ tokenHash: string; expiresAt: number }> = [];
+
   for (const s of campusState.sessions) {
     if (s.expiresAt > now && now - s.lastActiveAt < SESSION_TTL_MS) {
       active.push(s);
     } else {
       changed = true;
+      revokedTokenHashes.add(s.tokenHash);
+      extraRevoked.push({ tokenHash: s.tokenHash, expiresAt: now + TOKEN_ENVELOPE_TTL_MS });
       recordLoginEvent({
         email: s.email,
         name: s.name,
@@ -590,15 +595,20 @@ export function pruneExpiredSessions(): boolean {
         actorName: s.name,
         actorDept: s.department,
         target: s.deviceLabel || 'Session',
-        detail: '30-day session expired.',
+        detail: '30-minute idle session expired.',
         ip: s.ip,
         deviceLabel: s.deviceLabel,
       });
     }
   }
 
-  const nextRevoked = campusState.revokedTokens.filter((r) => r.expiresAt > now).slice(0, 500);
-  if (nextRevoked.length !== campusState.revokedTokens.length) {
+  const nextRevoked = [
+    ...extraRevoked,
+    ...campusState.revokedTokens.filter(
+      (r) => r.expiresAt > now && !extraRevoked.some((er) => safeTimingEqualHex(er.tokenHash, r.tokenHash))
+    ),
+  ].slice(0, 500);
+  if (extraRevoked.length > 0 || nextRevoked.length !== campusState.revokedTokens.length) {
     campusState.revokedTokens = nextRevoked;
     changed = true;
   }
@@ -766,7 +776,6 @@ function setSessionCookie(req: Request, res: Response, token: string) {
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
     'SameSite=Lax',
   ];
   if (isHttpsRequest(req)) {
@@ -878,7 +887,7 @@ export function resolveSessionByToken(
   };
   campusState.sessions = [hydratedSess, ...campusState.sessions];
   const sessionUser = toSessionUser(account);
-  const refreshed = issueSignedSessionToken(sessionUser, hydratedSess.sessionId, hydratedSess.expiresAt);
+  const refreshed = issueSignedSessionToken(sessionUser, hydratedSess.sessionId, now + TOKEN_ENVELOPE_TTL_MS);
   hydratedSess.tokenHash = sha256Hex(refreshed);
   return { user: sessionUser, session: hydratedSess, tokenToRefresh: refreshed };
 }
@@ -1115,8 +1124,13 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     if (!resolved) {
       return res.status(401).json({ ok: false, error: 'Authentication required. Please sign in with @psgitech.ac.in.' });
     }
-    resolved.session.lastActiveAt = Date.now();
-    resolved.session.expiresAt = Date.now() + SESSION_TTL_MS;
+    const prevActive = resolved.session.lastActiveAt;
+    const now = Date.now();
+    resolved.session.lastActiveAt = now;
+    resolved.session.expiresAt = now + SESSION_TTL_MS;
+    if (now - prevActive >= 5000) {
+      persistState();
+    }
     req.authUser = resolved.user;
     req.authSession = resolved.session;
     next();
@@ -1170,9 +1184,11 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       resolved.session.lastHeartbeatAt = now;
       resolved.session.expiresAt = now + SESSION_TTL_MS;
       checkOverdueHandoversAndRentals();
+      const existingToken = extractToken(req);
       const activeToken =
         resolved.tokenToRefresh ||
-        issueSignedSessionToken(resolved.user, resolved.session.sessionId, resolved.session.expiresAt);
+        existingToken ||
+        issueSignedSessionToken(resolved.user, resolved.session.sessionId, now + TOKEN_ENVELOPE_TTL_MS);
       if (activeToken) {
         resolved.session.tokenHash = sha256Hex(activeToken);
         setSessionCookie(req, res, activeToken);
@@ -1219,7 +1235,8 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       if (campusState.registeredAccounts.some((acc) => acc.email.toLowerCase() === cleanEmail)) {
         return res.status(409).json({
           ok: false,
-          error: 'This PSG iTech email is already registered. Please Sign In or use Forgot Password.',
+          alreadyExists: true,
+          error: 'Account already exists. Please sign in.',
         });
       }
 
@@ -1261,7 +1278,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       const sessionUser = toSessionUser(newAcc);
       const sessionId = `sess-${now}-${crypto.randomBytes(3).toString('hex')}`;
       const expiresAt = now + SESSION_TTL_MS;
-      const rawToken = issueSignedSessionToken(sessionUser, sessionId, expiresAt);
+      const rawToken = issueSignedSessionToken(sessionUser, sessionId, now + TOKEN_ENVELOPE_TTL_MS);
       const deviceLabel = extractDeviceLabel(req);
       const ip = extractClientIp(req);
       const sessionRecord: StoredSession = {
@@ -1422,7 +1439,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       const sessionUser = toSessionUser(account);
       const sessionId = `sess-${now}-${crypto.randomBytes(3).toString('hex')}`;
       const expiresAt = now + SESSION_TTL_MS;
-      const rawToken = issueSignedSessionToken(sessionUser, sessionId, expiresAt);
+      const rawToken = issueSignedSessionToken(sessionUser, sessionId, now + TOKEN_ENVELOPE_TTL_MS);
       const sessionRecord: StoredSession = {
         sessionId,
         tokenHash: sha256Hex(rawToken),

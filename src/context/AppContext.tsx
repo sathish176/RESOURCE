@@ -40,7 +40,12 @@ const AUTH_TOKEN_STORAGE_KEY = 'resource_auth_token_v1';
 
 function loadStoredAuthToken(): string | null {
   try {
-    const val = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    try {
+      localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    } catch {
+      // Ignore cleanup errors
+    }
+    const val = sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
     return val && val.trim() ? val.trim() : null;
   } catch {
     return null;
@@ -49,10 +54,15 @@ function loadStoredAuthToken(): string | null {
 
 function saveStoredAuthToken(token: string | null | undefined) {
   try {
-    if (token && token.trim()) {
-      localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token.trim());
-    } else {
+    try {
       localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    } catch {
+      // Ignore cleanup errors
+    }
+    if (token && token.trim()) {
+      sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token.trim());
+    } else {
+      sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
     }
   } catch {
     // Ignore storage errors
@@ -287,7 +297,7 @@ interface AppContextValue {
   markNotificationsRead: () => void;
   loggedInMembersCount: number;
   totalRegisteredUsers: number;
-  registerAccount: (form: RegisterInput) => Promise<{ ok: boolean; error?: string }>;
+  registerAccount: (form: RegisterInput) => Promise<{ ok: boolean; error?: string; alreadyExists?: boolean }>;
   loginWithPassword: (email: string, password: string) => Promise<{ ok: boolean; error?: string; notRegistered?: boolean }>;
   requestPasswordReset: (email: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
   resetPasswordWithCode: (email: string, code: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
@@ -463,22 +473,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (Array.isArray(serverState.messages)) setMessages(serverState.messages);
   }, []);
 
-  const clearAuthLocal = useCallback(() => {
-    authTokenRef.current = null;
-    saveStoredAuthToken(null);
-    setUser(null);
-    setTransactions([]);
-    setNegotiations([]);
-    setPaymentOrders([]);
-    setMediationCases([]);
-    setNotifications([]);
-  }, []);
+  const clearAuthLocal = useCallback(
+    (expired = false) => {
+      const wasSignedIn = Boolean(authTokenRef.current);
+      authTokenRef.current = null;
+      saveStoredAuthToken(null);
+      setUser(null);
+      setTransactions([]);
+      setNegotiations([]);
+      setPaymentOrders([]);
+      setMediationCases([]);
+      setNotifications([]);
+      if (expired && wasSignedIn) {
+        showToast('Your session expired after 30 minutes of inactivity. Please sign in to return to this page.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const apiFetchWithSessionGuard = useCallback(
+    async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const res = await apiFetch(input, init);
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (
+        res.status === 401 &&
+        authTokenRef.current &&
+        !urlStr.includes('/api/auth/login') &&
+        !urlStr.includes('/api/auth/register') &&
+        !urlStr.includes('/api/auth/reset-password') &&
+        !urlStr.includes('/api/auth/session')
+      ) {
+        clearAuthLocal(true);
+      }
+      return res;
+    },
+    [apiFetch, clearAuthLocal]
+  );
 
   const refreshState = useCallback(async () => {
     try {
       const res = await apiFetch('/api/campus-state');
       if (res.status === 401) {
-        clearAuthLocal();
+        clearAuthLocal(true);
         return;
       }
       const data = await readJsonSafe<{ ok?: boolean; state?: ScopedServerState }>(res);
@@ -490,11 +526,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [apiFetch, applyServerState, clearAuthLocal]);
 
-  // Initial session restoration (30-day persistent login; auto-enters website without login screen)
+  // Tab reload session restoration (sessionStorage only; fresh visits/tabs show Sign In without auto-login)
   useEffect(() => {
     let active = true;
     const initSession = async () => {
       try {
+        const storedToken = loadStoredAuthToken();
+        if (!storedToken) {
+          authTokenRef.current = null;
+          setUser(null);
+          try {
+            const res = await fetch('/api/public-metrics');
+            const mData = await readJsonSafe<{ ok?: boolean; metrics?: PublicMetrics }>(res);
+            if (active && mData?.ok && mData?.metrics) {
+              setPublicMetrics(mData.metrics);
+            }
+          } catch {
+            // Ignore public metrics network error
+          }
+          return;
+        }
+
+        authTokenRef.current = storedToken;
         const { data } = await fetchJsonWithRetry<{
           metrics?: PublicMetrics;
           authenticated?: boolean;
@@ -512,7 +565,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setUser(data.user);
           if (data.state) applyServerState(data.state);
         } else if (data) {
-          clearAuthLocal();
+          clearAuthLocal(true);
         }
       } catch {
         // Ignore network error on initial load
@@ -551,7 +604,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       try {
         const res = await apiFetch('/api/auth/heartbeat', { method: 'POST' });
         if (res.status === 401) {
-          clearAuthLocal();
+          clearAuthLocal(true);
           return;
         }
         const data = await readJsonSafe<{ metrics?: PublicMetrics }>(res);
@@ -1647,7 +1700,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   // --- Auth Flows (Resilient fetch + no insecure local fallbacks) ---
-  const registerAccount = async (form: RegisterInput): Promise<{ ok: boolean; error?: string }> => {
+  const registerAccount = async (
+    form: RegisterInput
+  ): Promise<{ ok: boolean; error?: string; alreadyExists?: boolean }> => {
     if (!isPsgCollegeEmail(form.email)) {
       return {
         ok: false,
@@ -1662,6 +1717,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const { res, data, networkError } = await fetchJsonWithRetry<{
       ok?: boolean;
       error?: string;
+      alreadyExists?: boolean;
       token?: string;
       user?: StudentUser;
       state?: ScopedServerState;
@@ -1674,7 +1730,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: networkError || 'Unable to reach server during registration. Please retry.' };
     }
     if (!res.ok || !data.ok || !data.user) {
-      return { ok: false, error: data.error || 'Could not register account.' };
+      return {
+        ok: false,
+        alreadyExists: Boolean(data.alreadyExists || res.status === 409),
+        error: data.error || 'Could not register account.',
+      };
     }
     if (data.token) {
       authTokenRef.current = data.token;
@@ -1811,7 +1871,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         user,
         sessionChecked,
         setUser,
-        apiFetch,
+        apiFetch: apiFetchWithSessionGuard,
         refreshState,
         isCreator,
         isMainCreator,

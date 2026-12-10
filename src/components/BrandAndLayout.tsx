@@ -625,6 +625,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
   const [mode, setMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [errorMsg, setErrorMsg] = useState('');
   const [notRegisteredHint, setNotRegisteredHint] = useState(false);
+  const [alreadyExistsHint, setAlreadyExistsHint] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
   // Forgot-password state
@@ -653,6 +654,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
     setMode(nextMode);
     setErrorMsg('');
     setNotRegisteredHint(false);
+    setAlreadyExistsHint(false);
     setResetRequested(false);
     setEnteredCode('');
     setNewPassword('');
@@ -666,6 +668,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
     if (submitting) return;
     setErrorMsg('');
     setNotRegisteredHint(false);
+    setAlreadyExistsHint(false);
 
     if (!isPsgCollegeEmail(form.email)) {
       setErrorMsg(
@@ -713,6 +716,7 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
       setSubmitting(false);
       if (!res.ok && res.error) {
         setErrorMsg(res.error);
+        setAlreadyExistsHint(Boolean(res.alreadyExists));
       }
       return;
     }
@@ -1102,12 +1106,21 @@ export function AuthFormCard({ onClose }: { onClose?: () => void }) {
                 Create Account with {form.email.trim()} <ArrowRight className="w-3 h-3" />
               </button>
             )}
+            {alreadyExistsHint && mode === 'register' && (
+              <button
+                type="button"
+                onClick={() => switchMode('login')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-500/20 border border-teal-400/40 text-teal-200 font-bold hover:bg-teal-500/30 transition"
+              >
+                Go to Sign In <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
           </div>
         )}
 
         <p className="text-[11px] text-slate-400 leading-relaxed">
-          Once registered, your account and password are saved so you can sign in anytime by entering your{' '}
-          <code className="text-teal-300">@psgitech.ac.in</code> Sign In ID and password.
+          Register once with your <code className="text-teal-300">@psgitech.ac.in</code> ID. For security, each fresh
+          visit asks you to sign in, while page reloads stay signed in on your active page (30-minute idle timeout).
         </p>
 
         <button
