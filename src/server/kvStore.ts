@@ -54,10 +54,11 @@ export async function loadRemoteJson<T>(key: string): Promise<T | null> {
   try {
     const res = await fetch(`${cfg.url}/get/${encodeURIComponent(key)}`, {
       method: 'GET',
+      cache: 'no-store',
       headers: {
         Authorization: `Bearer ${cfg.token}`,
       },
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { result?: unknown };
@@ -71,6 +72,145 @@ export async function loadRemoteJson<T>(key: string): Promise<T | null> {
     return null;
   } catch (err) {
     console.warn(`[RE:SOURCE KV] Failed to load remote key "${key}":`, err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+export async function saveRemoteJsonNow(key: string, value: unknown): Promise<boolean> {
+  const cfg = getKvConfig();
+  if (!cfg) return true;
+
+  const nextSeq = (latestSeq.get(key) || 0) + 1;
+  latestSeq.set(key, nextSeq);
+
+  const prev = pendingWrites.get(key) || Promise.resolve();
+  const payload = JSON.stringify(value);
+  let success = false;
+
+  const task = prev
+    .catch(() => undefined)
+    .then(async () => {
+      const res = await fetch(cfg.url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(['SET', key, payload]),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        console.warn(`[RE:SOURCE KV] Immediate save failed for "${key}" (${res.status}): ${text.slice(0, 160)}`);
+        success = false;
+        return;
+      }
+      success = true;
+    })
+    .catch((err) => {
+      console.warn(`[RE:SOURCE KV] Immediate save error for "${key}":`, err instanceof Error ? err.message : err);
+      success = false;
+    });
+
+  pendingWrites.set(key, task);
+  await task;
+  return success;
+}
+
+export async function hsetRemoteField(hashKey: string, field: string, value: unknown): Promise<boolean> {
+  const cfg = getKvConfig();
+  if (!cfg) return true;
+
+  try {
+    const res = await fetch(cfg.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['HSET', hashKey, field, JSON.stringify(value)]),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      console.warn(`[RE:SOURCE KV] HSET failed for "${hashKey}[${field}]" (${res.status}): ${text.slice(0, 160)}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(`[RE:SOURCE KV] HSET error for "${hashKey}[${field}]":`, err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+export async function hdelRemoteField(hashKey: string, field: string): Promise<boolean> {
+  const cfg = getKvConfig();
+  if (!cfg) return true;
+
+  try {
+    const res = await fetch(cfg.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['HDEL', hashKey, field]),
+      signal: AbortSignal.timeout(5000),
+    });
+    return res.ok;
+  } catch (err) {
+    console.warn(`[RE:SOURCE KV] HDEL error for "${hashKey}[${field}]":`, err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+export async function hgetAllRemoteJson<T>(hashKey: string): Promise<Record<string, T> | null> {
+  const cfg = getKvConfig();
+  if (!cfg) return null;
+
+  try {
+    const res = await fetch(cfg.url, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['HGETALL', hashKey]),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { result?: unknown };
+    if (!data.result) return null;
+
+    const out: Record<string, T> = {};
+    if (Array.isArray(data.result)) {
+      for (let i = 0; i + 1 < data.result.length; i += 2) {
+        const k = String(data.result[i] || '');
+        const rawVal = data.result[i + 1];
+        if (!k || rawVal === null || rawVal === undefined) continue;
+        try {
+          out[k] = (typeof rawVal === 'string' ? JSON.parse(rawVal) : rawVal) as T;
+        } catch {
+          // Ignore malformed field JSON
+        }
+      }
+      return out;
+    }
+    if (typeof data.result === 'object') {
+      for (const [k, rawVal] of Object.entries(data.result as Record<string, unknown>)) {
+        if (rawVal === null || rawVal === undefined) continue;
+        try {
+          out[k] = (typeof rawVal === 'string' ? JSON.parse(rawVal) : rawVal) as T;
+        } catch {
+          // Ignore malformed field JSON
+        }
+      }
+      return out;
+    }
+    return null;
+  } catch (err) {
+    console.warn(`[RE:SOURCE KV] HGETALL error for "${hashKey}":`, err instanceof Error ? err.message : err);
     return null;
   }
 }

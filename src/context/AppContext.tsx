@@ -327,7 +327,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
   const prefs = useMemo(() => loadUiPrefs(), []);
 
-  // HttpOnly cookie from server + localStorage fallback bearer token for 30-day persistence
+  // HttpOnly browser session cookie from server + sessionStorage bearer token for same-tab reloads only
   const authTokenRef = useRef<string | null>(loadStoredAuthToken());
 
   const [user, setUser] = useState<StudentUser | null>(null);

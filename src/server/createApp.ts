@@ -60,8 +60,12 @@ import {
 } from './networkDiagnostics.ts';
 import {
   hasRemoteKv,
+  hdelRemoteField,
+  hgetAllRemoteJson,
+  hsetRemoteField,
   loadRemoteJson,
   resolveDataDir,
+  saveRemoteJsonNow,
   scheduleRemoteJsonSave,
 } from './kvStore.ts';
 
@@ -72,6 +76,8 @@ const TOKEN_ENVELOPE_TTL_MS = 12 * 60 * 60 * 1000; // 12h max cryptographic enve
 const ONLINE_WINDOW_MS = 90 * 1000; // 90 seconds active heartbeat window
 const HANDOVER_48H_MS = 48 * 60 * 60 * 1000;
 const CAMPUS_KV_KEY = 'resource:campus-state:v1';
+const ACCOUNTS_KV_KEY = 'resource:accounts:v1';
+const ACCOUNTS_HASH_KEY = 'resource:accounts:hash:v1';
 const MAX_ACTIVITY_EVENTS = 5000;
 
 interface StoredSession extends ActiveSessionInfo {
@@ -397,19 +403,88 @@ function loadStateFromDisk(): CampusState {
 let campusState: CampusState = loadStateFromDisk();
 let lastCampusKvSyncAt = 0;
 
+function mergeRegisteredAccounts(lists: Array<RegisteredAccount[] | null | undefined>): RegisteredAccount[] {
+  const byEmail = new Map<string, RegisteredAccount>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const acc of list) {
+      if (!acc || !acc.email) continue;
+      const cleanEmail = String(acc.email).trim().toLowerCase();
+      if (!cleanEmail) continue;
+      const existing = byEmail.get(cleanEmail);
+      const isMain = isMainCreatorEmail(cleanEmail);
+      const normalized: RegisteredAccount = {
+        ...acc,
+        email: cleanEmail,
+        role: isMain ? 'admin' : 'student',
+        banned: isMain ? false : Boolean(acc.banned),
+      };
+      if (!existing) {
+        byEmail.set(cleanEmail, normalized);
+      } else {
+        byEmail.set(cleanEmail, {
+          ...existing,
+          ...normalized,
+          passwordHash: normalized.passwordHash || existing.passwordHash,
+          phone: normalized.phone || existing.phone,
+          whatsapp: normalized.whatsapp || existing.whatsapp,
+          greenPoints: Math.max(existing.greenPoints || 0, normalized.greenPoints || 0),
+          role: isMain ? 'admin' : 'student',
+          banned: isMain ? false : Boolean(normalized.banned),
+        });
+      }
+    }
+  }
+  return Array.from(byEmail.values());
+}
+
 export async function syncCampusStateFromKv(force = false): Promise<void> {
   if (!hasRemoteKv()) return;
   const now = Date.now();
   if (!force && lastCampusKvSyncAt > 0 && now - lastCampusKvSyncAt < 1200) return;
-  const remote = await loadRemoteJson<Partial<CampusState>>(CAMPUS_KV_KEY);
+
+  const [remote, remoteAccountsList, remoteAccountsHash] = await Promise.all([
+    loadRemoteJson<Partial<CampusState>>(CAMPUS_KV_KEY),
+    loadRemoteJson<RegisteredAccount[]>(ACCOUNTS_KV_KEY),
+    hgetAllRemoteJson<RegisteredAccount>(ACCOUNTS_HASH_KEY),
+  ]);
   lastCampusKvSyncAt = Date.now();
+
+  const hashValues = remoteAccountsHash ? Object.values(remoteAccountsHash) : [];
   if (remote && typeof remote === 'object') {
-    campusState = sanitizeParsedState(remote).state;
+    const nextState = sanitizeParsedState(remote).state;
+    // Merge accounts from the permanent hash & backup list so concurrent registrations are never lost
+    const mergedAccounts = mergeRegisteredAccounts([
+      nextState.registeredAccounts,
+      remoteAccountsList,
+      hashValues,
+    ]);
+    if (mergedAccounts.length > 0) {
+      nextState.registeredAccounts = mergedAccounts;
+    }
+    // Keep non-revoked active sessions from both remote and current instance
+    const revokedSet = new Set(nextState.revokedTokens.map((r) => r.tokenHash));
+    for (const h of revokedTokenHashes) revokedSet.add(h);
+    const sessionByHash = new Map<string, StoredSession>();
+    for (const s of [...nextState.sessions, ...campusState.sessions]) {
+      if (!s || !s.tokenHash || revokedSet.has(s.tokenHash) || s.expiresAt <= now) continue;
+      const prev = sessionByHash.get(s.tokenHash);
+      if (!prev || s.lastActiveAt > prev.lastActiveAt) {
+        sessionByHash.set(s.tokenHash, s);
+      }
+    }
+    nextState.sessions = Array.from(sessionByHash.values());
+    campusState = nextState;
+  } else if (hashValues.length > 0 || (Array.isArray(remoteAccountsList) && remoteAccountsList.length > 0)) {
+    campusState.registeredAccounts = mergeRegisteredAccounts([
+      campusState.registeredAccounts,
+      remoteAccountsList,
+      hashValues,
+    ]);
   }
 }
 
-function persistState() {
-  scheduleRemoteJsonSave(CAMPUS_KV_KEY, campusState);
+function writeStateToDisk() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const tmpFile = `${STATE_FILE}.tmp`;
@@ -418,6 +493,26 @@ function persistState() {
   } catch (err) {
     console.warn('[RE:SOURCE] Failed to persist campus state:', err);
   }
+}
+
+function persistState() {
+  scheduleRemoteJsonSave(CAMPUS_KV_KEY, campusState);
+  scheduleRemoteJsonSave(ACCOUNTS_KV_KEY, campusState.registeredAccounts);
+  writeStateToDisk();
+}
+
+async function persistStateNow(accountToSync?: RegisteredAccount): Promise<boolean> {
+  writeStateToDisk();
+  if (!hasRemoteKv()) return true;
+
+  const [hashOk, accountsOk, stateOk] = await Promise.all([
+    accountToSync
+      ? hsetRemoteField(ACCOUNTS_HASH_KEY, accountToSync.email.trim().toLowerCase(), accountToSync)
+      : Promise.resolve(true),
+    saveRemoteJsonNow(ACCOUNTS_KV_KEY, campusState.registeredAccounts),
+    saveRemoteJsonNow(CAMPUS_KV_KEY, campusState),
+  ]);
+  return Boolean(hashOk && accountsOk && stateOk);
 }
 
 function sanitizeAccount(acc: RegisteredAccount): RegisteredAccount {
@@ -837,36 +932,18 @@ export function resolveSessionByToken(
     }
   }
 
-  // Cross-instance fallback for signed 30-day v2 tokens (e.g., separate Vercel serverless instances)
+  // Cross-instance fallback for active signed v2 tokens (e.g., separate Vercel serverless instances)
   const signed = verifySignedSessionToken(token);
   if (!signed) return null;
 
   const cleanEmail = signed.email.trim().toLowerCase();
-  let account = campusState.registeredAccounts.find((a) => a.email.toLowerCase() === cleanEmail);
-  if (account && account.banned && !isMainCreatorEmail(cleanEmail)) {
+  const account = campusState.registeredAccounts.find((a) => a.email.toLowerCase() === cleanEmail);
+  if (!account) {
+    // Do not auto-invent passwordless accounts when authoritative KV account store does not have this email
     return null;
   }
-  if (!account) {
-    const creator = getCreatorByEmail(cleanEmail);
-    account = {
-      id: signed.uid || (creator ? `creator-${cleanEmail.split('@')[0]}` : `stu-${Date.now()}`),
-      name: signed.name || creator?.name || cleanEmail.split('@')[0],
-      email: cleanEmail,
-      regNo: signed.regNo || cleanEmail.split('@')[0].toUpperCase(),
-      phone: signed.phone || '',
-      whatsapp: signed.whatsapp || signed.phone || '',
-      department: signed.department || 'CSE',
-      academicYear: signed.academicYear || '2nd Year',
-      semester: signed.semester || 'Sem 4',
-      role: isMainCreatorEmail(cleanEmail) ? 'admin' : 'student',
-      verified: true,
-      greenPoints: 100,
-      bio: creator
-        ? `${creator.role} of RE:SOURCE · ${COLLEGE_INFO.shortName}`
-        : `Verified ${COLLEGE_INFO.shortName} member.`,
-      createdAt: new Date().toISOString().slice(0, 10),
-    };
-    campusState.registeredAccounts = [account, ...campusState.registeredAccounts];
+  if (account.banned && !isMainCreatorEmail(cleanEmail)) {
+    return null;
   }
 
   const now = Date.now();
@@ -887,9 +964,7 @@ export function resolveSessionByToken(
   };
   campusState.sessions = [hydratedSess, ...campusState.sessions];
   const sessionUser = toSessionUser(account);
-  const refreshed = issueSignedSessionToken(sessionUser, hydratedSess.sessionId, now + TOKEN_ENVELOPE_TTL_MS);
-  hydratedSess.tokenHash = sha256Hex(refreshed);
-  return { user: sessionUser, session: hydratedSess, tokenToRefresh: refreshed };
+  return { user: sessionUser, session: hydratedSess };
 }
 
 function resolveAuthSession(req: AuthedRequest): { user: StudentUser; session: StoredSession; tokenToRefresh?: string } | null {
@@ -1103,10 +1178,11 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
   app.use(express.json({ limit: '16mb' }));
 
   // Sync optional external KV/Redis state across serverless invocations
-  app.use('/api', async (_req, _res, next) => {
+  app.use('/api', async (req, _res, next) => {
     try {
       if (hasRemoteKv()) {
-        await Promise.all([syncCampusStateFromKv(), syncDiagnosticsFromKv()]);
+        const isAuthPath = req.path.startsWith('/auth/');
+        await Promise.all([syncCampusStateFromKv(isAuthPath), syncDiagnosticsFromKv()]);
       }
       next();
     } catch (err) {
@@ -1167,7 +1243,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
   app.get('/api/auth/session', async (req: AuthedRequest, res) => {
     try {
       if (hasRemoteKv()) {
-        await syncCampusStateFromKv();
+        await syncCampusStateFromKv(true);
       }
       const resolved = resolveAuthSession(req);
       if (!resolved) {
@@ -1193,7 +1269,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         resolved.session.tokenHash = sha256Hex(activeToken);
         setSessionCookie(req, res, activeToken);
       }
-      persistState();
+      await persistStateNow();
       return res.json({
         ok: true,
         authenticated: true,
@@ -1220,8 +1296,9 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     res.json({ ok: true, metrics: getPublicMetrics(req.authUser) });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     try {
+      await syncCampusStateFromKv(true);
       const form = req.body || {};
       const email = String(form.email || '');
       if (!isPsgCollegeEmail(email)) {
@@ -1318,7 +1395,18 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         deviceLabel,
       });
       upsertVisitLog(sessionUser);
-      persistState();
+
+      const savedOk = await persistStateNow(newAcc);
+      if (hasRemoteKv() && !savedOk) {
+        campusState.registeredAccounts = campusState.registeredAccounts.filter(
+          (acc) => acc.email.toLowerCase() !== cleanEmail
+        );
+        campusState.sessions = campusState.sessions.filter((s) => s.sessionId !== sessionId);
+        return res.status(503).json({
+          ok: false,
+          error: 'Could not save account permanently to database. Please try again in a moment.',
+        });
+      }
 
       setSessionCookie(req, res, rawToken);
       broadcastUpdate('metrics');
@@ -1335,8 +1423,9 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     }
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     try {
+      await syncCampusStateFromKv(true);
       const email = String(req.body?.email || '');
       const password = String(req.body?.password || '');
       const deviceLabel = extractDeviceLabel(req);
@@ -1370,7 +1459,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
           ip,
           deviceLabel,
         });
-        persistState();
+        await persistStateNow();
         return res.status(401).json({
           ok: false,
           notRegistered: true,
@@ -1398,7 +1487,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
           ip,
           deviceLabel,
         });
-        persistState();
+        await persistStateNow();
         return res.status(403).json({
           ok: false,
           error: account.banReason
@@ -1428,7 +1517,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
           ip,
           deviceLabel,
         });
-        persistState();
+        await persistStateNow();
         return res.status(401).json({
           ok: false,
           error: 'Incorrect password. Please check your password or use "Forgot Password".',
@@ -1476,7 +1565,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         deviceLabel,
       });
       upsertVisitLog(sessionUser);
-      persistState();
+      await persistStateNow();
 
       setSessionCookie(req, res, rawToken);
       broadcastUpdate('metrics');
@@ -1493,7 +1582,8 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     }
   });
 
-  app.post('/api/auth/logout', (req: AuthedRequest, res) => {
+  app.post('/api/auth/logout', async (req: AuthedRequest, res) => {
+    await syncCampusStateFromKv(true);
     const token = extractToken(req);
     const ip = extractClientIp(req);
     const deviceLabel = extractDeviceLabel(req);
@@ -1526,15 +1616,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
           deviceLabel: sess.deviceLabel || deviceLabel,
         });
       }
-      persistState();
+      await persistStateNow();
       broadcastUpdate('metrics');
     }
     clearSessionCookie(req, res);
     res.json({ ok: true, metrics: getPublicMetrics() });
   });
 
-  app.post('/api/auth/request-reset', (req, res) => {
+  app.post('/api/auth/request-reset', async (req, res) => {
     try {
+      await syncCampusStateFromKv(true);
       const email = String(req.body?.email || '');
       if (!isPsgCollegeEmail(email)) {
         return res.status(400).json({
@@ -1568,7 +1659,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         ip: extractClientIp(req),
         deviceLabel: extractDeviceLabel(req),
       });
-      persistState();
+      await persistStateNow();
       console.info(`[RE:SOURCE Auth] Password reset requested for ${cleanEmail} (6-digit code logged for Main Creator verification).`);
       return res.json({
         ok: true,
@@ -1580,8 +1671,9 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     }
   });
 
-  app.post('/api/auth/reset-password', (req, res) => {
+  app.post('/api/auth/reset-password', async (req, res) => {
     try {
+      await syncCampusStateFromKv(true);
       const email = String(req.body?.email || '');
       const code = String(req.body?.code || '').trim();
       const newPassword = String(req.body?.newPassword || '');
@@ -1599,7 +1691,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       const resetRec = campusState.passwordResets[cleanEmail];
       if (!resetRec || Date.now() > resetRec.expiresAt) {
         delete campusState.passwordResets[cleanEmail];
-        persistState();
+        await persistStateNow();
         return res.status(400).json({ ok: false, error: 'Verification code expired or not requested. Request a new code.' });
       }
       if (resetRec.attempts >= 5) {
@@ -1608,7 +1700,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
 
       if (!safeTimingEqualHex(resetRec.codeHash, sha256Hex(code))) {
         resetRec.attempts += 1;
-        persistState();
+        await persistStateNow();
         return res.status(400).json({ ok: false, error: 'Invalid 6-digit verification code.' });
       }
 
@@ -1617,23 +1709,24 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
         return res.status(404).json({ ok: false, error: 'Account not found.' });
       }
 
-      campusState.registeredAccounts[idx] = {
+      const updatedAcc: RegisteredAccount = {
         ...campusState.registeredAccounts[idx],
         passwordHash: hashPassword(newPassword),
       };
+      campusState.registeredAccounts[idx] = updatedAcc;
       delete campusState.passwordResets[cleanEmail];
       campusState.sessions = campusState.sessions.filter((s) => s.email.toLowerCase() !== cleanEmail);
       logSiteActivity({
         action: 'admin_action',
         actorEmail: cleanEmail,
-        actorName: campusState.registeredAccounts[idx].name,
-        actorDept: campusState.registeredAccounts[idx].department,
+        actorName: updatedAcc.name,
+        actorDept: updatedAcc.department,
         target: 'Password Reset',
         detail: 'Password updated via Main Creator verification code.',
         ip: extractClientIp(req),
         deviceLabel: extractDeviceLabel(req),
       });
-      persistState();
+      await persistStateNow(updatedAcc);
       broadcastUpdate('metrics');
       return res.json({ ok: true });
     } catch (err) {
@@ -1642,7 +1735,8 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     }
   });
 
-  app.post('/api/auth/update-account', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/update-account', requireAuth, async (req: AuthedRequest, res) => {
+    await syncCampusStateFromKv(true);
     const actor = req.authUser!;
     const targetEmail = String(req.body?.targetEmail || '').trim().toLowerCase();
     const updates = (req.body?.updates || {}) as Partial<RegisteredAccount>;
@@ -1661,9 +1755,10 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
     }
 
+    let updatedAcc: RegisteredAccount | undefined;
     campusState.registeredAccounts = campusState.registeredAccounts.map((acc) => {
       if (acc.email.toLowerCase() !== targetEmail) return acc;
-      return {
+      updatedAcc = {
         ...acc,
         ...(updates.name !== undefined ? { name: String(updates.name).trim() || acc.name } : {}),
         ...(updates.regNo !== undefined ? { regNo: String(updates.regNo).trim().toUpperCase() } : {}),
@@ -1684,6 +1779,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
           ? { passwordHash: hashPassword(updates.password.trim()) }
           : {}),
       };
+      return updatedAcc;
     });
 
     campusState.visitLogs = campusState.visitLogs.map((v) => {
@@ -1708,9 +1804,8 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       deviceLabel: extractDeviceLabel(req),
     });
 
-    persistState();
+    await persistStateNow(updatedAcc);
     broadcastUpdate('account');
-    const updatedAcc = campusState.registeredAccounts.find((a) => a.email.toLowerCase() === targetEmail);
     return res.json({
       ok: true,
       updatedUser: isSelf && updatedAcc ? toSessionUser(updatedAcc) : undefined,
@@ -1829,7 +1924,8 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     });
   });
 
-  app.post('/api/admin/users/:email/ban', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/users/:email/ban', requireAdmin, async (req: AuthedRequest, res) => {
+    await syncCampusStateFromKv(true);
     const actor = req.authUser!;
     const targetEmail = decodeURIComponent(String(req.params.email || '')).trim().toLowerCase();
     if (!targetEmail) return res.status(400).json({ ok: false, error: 'Missing target email.' });
@@ -1843,11 +1939,16 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     const nextBanned = req.body?.banned !== undefined ? Boolean(req.body.banned) : !Boolean(target.banned);
     const banReason = String(req.body?.banReason || '').trim() || undefined;
 
-    campusState.registeredAccounts = campusState.registeredAccounts.map((a) =>
-      a.email.toLowerCase() === targetEmail
-        ? { ...a, banned: nextBanned, banReason: nextBanned ? banReason || 'Suspended by Main Creator.' : undefined }
-        : a
-    );
+    let updatedTarget: RegisteredAccount | undefined;
+    campusState.registeredAccounts = campusState.registeredAccounts.map((a) => {
+      if (a.email.toLowerCase() !== targetEmail) return a;
+      updatedTarget = {
+        ...a,
+        banned: nextBanned,
+        banReason: nextBanned ? banReason || 'Suspended by Main Creator.' : undefined,
+      };
+      return updatedTarget;
+    });
     if (nextBanned) {
       campusState.sessions = campusState.sessions.filter((s) => s.email.toLowerCase() !== targetEmail);
     }
@@ -1863,7 +1964,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       deviceLabel: extractDeviceLabel(req),
     });
 
-    persistState();
+    await persistStateNow(updatedTarget);
     broadcastUpdate('account');
     return res.json({
       ok: true,
@@ -1872,7 +1973,8 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
     });
   });
 
-  app.delete('/api/admin/users/:email', requireAdmin, (req: AuthedRequest, res) => {
+  app.delete('/api/admin/users/:email', requireAdmin, async (req: AuthedRequest, res) => {
+    await syncCampusStateFromKv(true);
     const actor = req.authUser!;
     const targetEmail = decodeURIComponent(String(req.params.email || '')).trim().toLowerCase();
     if (!targetEmail) return res.status(400).json({ ok: false, error: 'Missing target email.' });
@@ -1901,7 +2003,7 @@ export function createCampusApp(options: CreateCampusAppOptions = {}) {
       deviceLabel: extractDeviceLabel(req),
     });
 
-    persistState();
+    await Promise.all([hdelRemoteField(ACCOUNTS_HASH_KEY, targetEmail), persistStateNow()]);
     broadcastUpdate('account');
     return res.json({
       ok: true,
